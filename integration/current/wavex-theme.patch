@@ -2,30 +2,25 @@ diff --git a/core/debuglink/debuglink_view_radio.c b/core/debuglink/debuglink_vi
 index 7c368b5..b48148e 100644
 --- a/core/debuglink/debuglink_view_radio.c
 +++ b/core/debuglink/debuglink_view_radio.c
-@@ -676,7 +676,7 @@ uint8_t debuglink_radio_feature_op(uint8_t op, const uint8_t *a, uint16_t len)
- 		uint16_t v = (uint16_t)(a[1] | (a[2] << 8));
+@@ -677,5 +677,5 @@ uint8_t debuglink_radio_feature_op(uint8_t op, const uint8_t *a, uint16_t len)
  #if CONFIG_UI_COLOR
  		if (a[0] == 39) {	// portable display theme
 -			if (v > SETTINGS_THEME_BLACK_ORANGE) return DL_ST_BAD_ARG;
 +			if (v > SETTINGS_THEME_WAVEX) return DL_ST_BAD_ARG;
  			settings_t *st = settings_begin();
  			ui_event_t ev = { .kind = UI_EV_APPLY_THEME };
- 			bool queued = ui_notify(&ev);
 diff --git a/core/settings/settings.h b/core/settings/settings.h
-index 1f7aeed..0863ee8 100644
+index ac157b1..2597674 100644
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
-@@ -287,6 +287,8 @@ typedef struct {
- #define SETTINGS_HOME_NO_SCAN_NUMBER	0x04u
+@@ -288,4 +288,6 @@ typedef struct {
  #define SETTINGS_HOME_ORANGE_THEME	0x08u	// fifth theme; the original theme byte also holds crash-contact bits
  #define SETTINGS_THEME_BLACK_ORANGE	4u
 +#define SETTINGS_HOME_WAVEX_THEME	0x10u	// sixth theme (WaveX colors and card Home), stored as the orange bit is
 +#define SETTINGS_THEME_WAVEX		5u
  #define SETTINGS_PAGE_BYTES	236u
  #define SETTINGS_PAGES_MAX	16u
- #define SETTINGS_PAGES		((sizeof(settings_t) + SETTINGS_PAGE_BYTES - 1u) / SETTINGS_PAGE_BYTES)
-@@ -371,12 +373,15 @@ static inline void settings_set_aprs_cp_ssid(settings_t *s, uint8_t ssid_plus_1)
- #define SETTINGS_HOME_LABEL_FIRST	0x80u
+@@ -372,10 +374,13 @@ static inline void settings_set_aprs_cp_ssid(settings_t *s, uint8_t ssid_plus_1)
  static inline uint8_t settings_theme(const settings_t *s)
  {
 +	if (s->home_flags & SETTINGS_HOME_WAVEX_THEME)
@@ -41,22 +36,18 @@ index 1f7aeed..0863ee8 100644
 +		(theme == SETTINGS_THEME_WAVEX ? SETTINGS_HOME_WAVEX_THEME : 0));
  	// Older firmware sees Dark for the new theme. The crash contact's upper bits stay intact.
  	s->theme = (uint8_t)((s->theme & ~SETTINGS_SMALL_MASK) | (theme <= SETTINGS_SMALL_MASK ? theme : 0));
- }
 diff --git a/core/ui/gfx.c b/core/ui/gfx.c
 index 1362d34..d786c4a 100644
 --- a/core/ui/gfx.c
 +++ b/core/ui/gfx.c
-@@ -11,6 +11,8 @@ static int width, height, bpp, stride;	// stride in bytes
- static int clip_x0, clip_y0, clip_x1, clip_y1;	// panel coordinates, x1, y1 exclusive
+@@ -12,4 +12,6 @@ static int clip_x0, clip_y0, clip_x1, clip_y1;	// panel coordinates, x1, y1 excl
  // The viewport (the board's safe area): every drawing call takes coordinates relative to it
  static int ox, oy, vw, vh;
 +// The safe area itself, which gfx_viewport narrows and gfx_viewport_reset restores
 +static int safe_ox, safe_oy, safe_vw, safe_vh;
  static uint32_t row_hash[GFX_MAX_ROWS];
  static bool all_dirty;
- static volatile uint32_t frames_begun, frames_done;
-@@ -148,6 +150,10 @@ bool gfx_init(const hal_display_t *disp)
- 		vw = width;
+@@ -149,4 +151,8 @@ bool gfx_init(const hal_display_t *disp)
  		vh = height;
  	}
 +	safe_ox = ox;
@@ -65,9 +56,7 @@ index 1362d34..d786c4a 100644
 +	safe_vh = vh;
  	gfx_clip_off();
  #if GFX_INDEXED
- 	pal_reset(0);		// the frame buffer starts as zeros
-@@ -170,6 +176,28 @@ void gfx_clip(int x, int y, int w, int h)
- 	clip_y1 = y + h > vh ? oy + vh : oy + y + h;
+@@ -171,4 +177,26 @@ void gfx_clip(int x, int y, int w, int h)
  }
  
 +void gfx_viewport(int x, int y, int w, int h)
@@ -94,9 +83,7 @@ index 1362d34..d786c4a 100644
 +
  void gfx_clip_off(void)
  {
- 	clip_x0 = ox;
-@@ -239,8 +267,18 @@ static void edge_pixel(int x, int y, color_t fg, unsigned a)
- #ifdef GFX_FIT_TRACE
+@@ -240,6 +268,16 @@ static void edge_pixel(int x, int y, color_t fg, unsigned a)
  static void trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const char *s)
  {
 -	const int clip[4] = { clip_x0 - ox, clip_y0 - oy, clip_x1 - ox, clip_y1 - oy };
@@ -115,13 +102,11 @@ index 1362d34..d786c4a 100644
 +	return raw_pixel(x + safe_ox, y + safe_oy);
  }
  #endif
- 
 diff --git a/core/ui/gfx.h b/core/ui/gfx.h
 index 57e995a..8f70c5c 100644
 --- a/core/ui/gfx.h
 +++ b/core/ui/gfx.h
-@@ -42,6 +42,11 @@ const void *gfx_framebuffer(void);
- // Drawing is clipped to this rectangle (and always to the screen)
+@@ -43,4 +43,9 @@ const void *gfx_framebuffer(void);
  void gfx_clip(int x, int y, int w, int h);
  void gfx_clip_off(void);
 +// Draw into part of the safe area as if it were the whole screen: coordinates, gfx_width / gfx_height and the clip
@@ -131,9 +116,7 @@ index 57e995a..8f70c5c 100644
 +void gfx_viewport_reset(void);
  
  void gfx_pixel(int x, int y, color_t c);
- color_t gfx_get_pixel(int x, int y);	// RGB565, or 0 / 1 on a 1 bpp panel
-@@ -100,6 +105,10 @@ void gfx_fit_trace(const char *src, const char *out);
- // before clipping) and the clip rectangle in force (x0, y0 inclusive, x1, y1 exclusive), for the layout check
+@@ -101,4 +106,8 @@ void gfx_fit_trace(const char *src, const char *out);
  typedef enum { GFX_TRACE_TEXT, GFX_TRACE_FILL, GFX_TRACE_CLEAR } gfx_trace_kind_t;
  void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int clip[4], const char *s);
 +// The safe area's size and its pixels in the trace's coordinates, whatever viewport (gfx_viewport) is in force
@@ -142,13 +125,11 @@ index 57e995a..8f70c5c 100644
 +color_t gfx_safe_pixel(int x, int y);
  #endif
  
- // Icons drawn from primitives
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index c1ed1d3..d48b64e 100644
+index 46583b6..b926e2c 100644
 --- a/core/ui/lang/es.po
 +++ b/core/ui/lang/es.po
-@@ -4457,6 +4457,11 @@ msgctxt "SET_VALUE_THEME_BLACK_ORANGE"
- msgid "Black/orange"
+@@ -4468,4 +4468,9 @@ msgid "Black/orange"
  msgstr "Negro/naranja"
  
 +#: core/ui/ui_menus.c
@@ -158,9 +139,7 @@ index c1ed1d3..d48b64e 100644
 +
  #: core/ui/ui_menus.c core/ui/ui_screens.c
  msgctxt "VALUE_DEFAULT"
- msgid "Default"
-@@ -5267,6 +5272,11 @@ msgctxt "SET_WHY_BLACK_ORANGE_PALETTE"
- msgid "Black/orange sets these colors"
+@@ -5298,4 +5303,9 @@ msgid "Black/orange sets these colors"
  msgstr "Negro/naranja fija estos colores"
  
 +#: core/ui/ui_menus.c
@@ -170,13 +149,11 @@ index c1ed1d3..d48b64e 100644
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_WHY_NIGHT_RED_ONLY"
- msgid "Night theme: red only"
 diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index 7a00a32..ca20082 100644
+index 1bdb174..39fb7dd 100644
 --- a/core/ui/lang/fr.po
 +++ b/core/ui/lang/fr.po
-@@ -4457,6 +4457,11 @@ msgctxt "SET_VALUE_THEME_BLACK_ORANGE"
- msgid "Black/orange"
+@@ -4468,4 +4468,9 @@ msgid "Black/orange"
  msgstr "Noir/orange"
  
 +#: core/ui/ui_menus.c
@@ -186,9 +163,7 @@ index 7a00a32..ca20082 100644
 +
  #: core/ui/ui_menus.c core/ui/ui_screens.c
  msgctxt "VALUE_DEFAULT"
- msgid "Default"
-@@ -5267,6 +5272,11 @@ msgctxt "SET_WHY_BLACK_ORANGE_PALETTE"
- msgid "Black/orange sets these colors"
+@@ -5298,4 +5303,9 @@ msgid "Black/orange sets these colors"
  msgstr "Noir/orange fixe ces couleurs"
  
 +#: core/ui/ui_menus.c
@@ -198,13 +173,11 @@ index 7a00a32..ca20082 100644
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_WHY_NIGHT_RED_ONLY"
- msgid "Night theme: red only"
 diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index ccdef42..7cc8ba8 100644
+index 0cb9ac8..dd1c430 100644
 --- a/core/ui/lang/it.po
 +++ b/core/ui/lang/it.po
-@@ -4457,6 +4457,11 @@ msgctxt "SET_VALUE_THEME_BLACK_ORANGE"
- msgid "Black/orange"
+@@ -4468,4 +4468,9 @@ msgid "Black/orange"
  msgstr "Nero/arancio"
  
 +#: core/ui/ui_menus.c
@@ -214,9 +187,7 @@ index ccdef42..7cc8ba8 100644
 +
  #: core/ui/ui_menus.c core/ui/ui_screens.c
  msgctxt "VALUE_DEFAULT"
- msgid "Default"
-@@ -5267,6 +5272,11 @@ msgctxt "SET_WHY_BLACK_ORANGE_PALETTE"
- msgid "Black/orange sets these colors"
+@@ -5298,4 +5303,9 @@ msgid "Black/orange sets these colors"
  msgstr "Nero/arancio imposta questi colori"
  
 +#: core/ui/ui_menus.c
@@ -226,13 +197,11 @@ index ccdef42..7cc8ba8 100644
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_WHY_NIGHT_RED_ONLY"
- msgid "Night theme: red only"
 diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index 29dd16e..b68aff3 100644
+index 9f98bc4..d17f8cb 100644
 --- a/core/ui/lang/zh.po
 +++ b/core/ui/lang/zh.po
-@@ -4459,6 +4459,11 @@ msgctxt "SET_VALUE_THEME_BLACK_ORANGE"
- msgid "Black/orange"
+@@ -4470,4 +4470,9 @@ msgid "Black/orange"
  msgstr "黑底橙字"
  
 +#: core/ui/ui_menus.c
@@ -242,9 +211,7 @@ index 29dd16e..b68aff3 100644
 +
  #: core/ui/ui_menus.c core/ui/ui_screens.c
  msgctxt "VALUE_DEFAULT"
- msgid "Default"
-@@ -5269,6 +5274,11 @@ msgctxt "SET_WHY_BLACK_ORANGE_PALETTE"
- msgid "Black/orange sets these colors"
+@@ -5300,4 +5305,9 @@ msgid "Black/orange sets these colors"
  msgstr "黑底橙字主题固定这些颜色"
  
 +#: core/ui/ui_menus.c
@@ -254,60 +221,50 @@ index 29dd16e..b68aff3 100644
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_WHY_NIGHT_RED_ONLY"
- msgid "Night theme: red only"
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 65deb65..5f824cb 100644
+index 0d7195c..f433dd8 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -8985,7 +8985,7 @@ static const tr_id_t n_style[] = { TRN(SET_VALUE_ACCENT_PINK, "Pink"), TRX(SET_V
- 	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic") };
+@@ -9064,5 +9064,5 @@ static const tr_id_t n_style[] = { TRN(SET_VALUE_ACCENT_PINK, "Pink"), TRX(SET_V
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
 -	UI_THEME_BLACK_ORANGE };
 +	UI_THEME_BLACK_ORANGE, UI_THEME_WAVEX };
  static const tr_id_t n_theme[] = {
  #if CONFIG_UI_KAWAII
- 	TRN(SET_VALUE_ACCENT_PINK, "Pink"),
-@@ -8994,7 +8994,7 @@ static const tr_id_t n_theme[] = {
- #endif
+@@ -9073,5 +9073,5 @@ static const tr_id_t n_theme[] = {
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)"),
 -	TRN(SET_VALUE_THEME_BLACK_ORANGE, "Black/orange") };
 +	TRN(SET_VALUE_THEME_BLACK_ORANGE, "Black/orange"), TRN(SET_VALUE_THEME_WAVEX, "WaveX") };
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
- static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -9934,6 +9934,8 @@ static const char *set_why_not(const set_item_t *s)
- 			return TR(SET_WHY_COLOR_SCREENS_ONLY, "Colors are for color screens");
+@@ -10022,4 +10022,6 @@ static const char *set_why_not(const set_item_t *s)
  		if (s->id != UI_SET_THEME && ui_svc_setting_get(UI_SET_THEME) == UI_THEME_BLACK_ORANGE)
  			return TR(SET_WHY_BLACK_ORANGE_PALETTE, "Black/orange sets these colors");
 +		if (s->id != UI_SET_THEME && ui_svc_setting_get(UI_SET_THEME) == UI_THEME_WAVEX)
 +			return TR(SET_WHY_WAVEX_PALETTE, "WaveX sets these colors");
  		if ((s->id == UI_SET_ACCENT || s->id == UI_SET_HOME_TEXT_COLOR) &&
  		    ui_svc_setting_get(UI_SET_THEME) == UI_THEME_NIGHT)
- 			return TR(SET_WHY_NIGHT_RED_ONLY, "Night theme: red only");
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 3fd7fff..212e4f7 100644
+index 9c0a4a1..31f2ca1 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
-@@ -74,13 +74,13 @@ void ui_home_name_first_set(bool on)
- 
+@@ -75,5 +75,5 @@ void ui_home_name_first_set(bool on)
  static bool kawaii(void)
  {
 -	return ui_theme != UI_THEME_NIGHT && ui_theme != UI_THEME_BLACK_ORANGE &&
 +	return ui_theme != UI_THEME_NIGHT && ui_theme != UI_THEME_BLACK_ORANGE && ui_theme != UI_THEME_WAVEX &&
  		ui_style == UI_STYLE_PINK && ui_style_available();
  }
- 
+@@ -81,5 +81,5 @@ static bool kawaii(void)
  static bool centered_home(void)
  {
 -	return ui_style == UI_STYLE_CENTERED && ui_style_available();
 +	return ui_theme != UI_THEME_WAVEX && ui_style == UI_STYLE_CENTERED && ui_style_available();
  }
  
- bool ui_home_name_first_available(void)
-@@ -170,6 +170,17 @@ static void kawaii_boot(const char *board_name, const char *version, const char
- #define centered_home() false
+@@ -171,4 +171,15 @@ static void kawaii_boot(const char *board_name, const char *version, const char
  #endif
  
 +// WaveX theme colors (UI_THEME_WAVEX)
@@ -323,9 +280,7 @@ index 3fd7fff..212e4f7 100644
 +
  static const color_t acc[UI_ACCENT_COUNT] = {
  	[UI_ACCENT_DEFAULT] = RGB565(216, 216, 216),
- 	[UI_ACCENT_RED] = RGB565(240, 112, 112),
-@@ -203,6 +214,13 @@ static void accent_apply(void)
- 		ui_col.strip_bg = ui_col.bg;
+@@ -204,4 +215,11 @@ static void accent_apply(void)
  		return;
  	}
 +	if (ui_theme == UI_THEME_WAVEX) {
@@ -337,9 +292,7 @@ index 3fd7fff..212e4f7 100644
 +	}
  	// Warnings on the filled strip (SCAN, MON, ROAM, unread, the lock, a low battery): dark amber where it reads, dark
  	// blue on the warm strips where amber can't; at least 5:1 on its strip after RGB565 rounding
- 	static const color_t warn[UI_ACCENT_COUNT] = {
-@@ -291,6 +309,20 @@ void ui_theme_set(uint8_t theme)
- 		ui_col.idle = ui_col.hint_bg = RGB565(56, 0, 0);
+@@ -292,4 +310,18 @@ void ui_theme_set(uint8_t theme)
  		ui_col.pill_fg = ui_col.bg;
  	}
 +	if (ui_theme == UI_THEME_WAVEX) {
@@ -358,9 +311,7 @@ index 3fd7fff..212e4f7 100644
 +	}
  	if (ui_theme == UI_THEME_BLACK_ORANGE) {
  		ui_col.fg = ui_col.tx = ui_col.rx = ui_col.warn = ui_col.priv = RGB565(255, 160, 64);
- 		ui_col.dim = RGB565(224, 128, 32);
-@@ -725,7 +757,8 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
- 		pfg = ui_col.pill_dark_fg;
+@@ -726,5 +758,6 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
  	// A filled strip (Settings > Display) draws on its own background in black, warnings in a dark shade that reads on
  	// it (accent_apply); the idle pill turns inverse on it, RX / TX / NO TX keep their colors and words (P5)
 -	bool filled = CONFIG_UI_COLOR && ui_strip_fill && gfx_bpp() != 1 && ui_theme != UI_THEME_BLACK_ORANGE;
@@ -368,9 +319,7 @@ index 3fd7fff..212e4f7 100644
 +		ui_theme != UI_THEME_WAVEX;
  	color_t sbg = filled ? ui_col.strip_bg : ui_col.bg, sfg = filled ? ui_col.pill_dark_fg : ui_col.fg;
  	color_t swarn = filled ? ui_col.strip_warn : ui_col.warn;
- 	if (filled && st == RS_IDLE) {
-@@ -4223,6 +4256,151 @@ void ui_classic_recent_update(const radio_view_t *v, uint32_t now) { (void)v; (v
- void ui_classic_recent_reset(void) {}
+@@ -4240,4 +4273,149 @@ void ui_classic_recent_reset(void) {}
  #endif
  
 +#if CONFIG_UI_COLOR
@@ -520,9 +469,7 @@ index 3fd7fff..212e4f7 100644
 +
  static void draw_home(const radio_view_t *v, const ui_state_t *s)
  {
- #if CONFIG_DUAL_WATCH
-@@ -4260,6 +4438,10 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
- 	ui_draw_top(v, s, NULL, NULL);
+@@ -4277,4 +4455,8 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
  	if (s->large_text) {
  		draw_home_large(v, s);
 +#if CONFIG_UI_COLOR
@@ -531,22 +478,18 @@ index 3fd7fff..212e4f7 100644
 +#endif
  	} else {
  		draw_place(v, s);
- 		draw_talk(v, s->label_first);
-@@ -4288,7 +4470,7 @@ void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
- {
+@@ -4305,5 +4487,5 @@ void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
  	uint8_t a = s->home_text_color;
  	if (!CONFIG_UI_COLOR || gfx_bpp() == 1 || ui_theme == UI_THEME_NIGHT || ui_theme == UI_THEME_BLACK_ORANGE ||
 -	    a == UI_ACCENT_DEFAULT || a >= UI_ACCENT_COUNT) {
 +	    ui_theme == UI_THEME_WAVEX || a == UI_ACCENT_DEFAULT || a >= UI_ACCENT_COUNT) {
  		draw_home(v, s);
  		return;
- 	}
 diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
 index e0bbe7d..7d04803 100644
 --- a/core/ui/ui_screens.h
 +++ b/core/ui/ui_screens.h
-@@ -221,7 +221,8 @@ typedef struct {
- } ui_colors_t;
+@@ -222,5 +222,6 @@ typedef struct {
  extern ui_colors_t ui_col;
  // Color theme on color displays (Settings > Display): 0 dark, 1 light, 2 high contrast. After ui_layout_init
 -enum { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT, UI_THEME_BLACK_ORANGE, UI_THEME_COUNT };
@@ -554,64 +497,54 @@ index e0bbe7d..7d04803 100644
 +       UI_THEME_COUNT };
  void ui_theme_set(uint8_t theme);
  uint8_t ui_theme_get(void);
- #if CONFIG_UI_KAWAII
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index 79e2358..30d18cd 100644
+index 2db1d81..1dfdde6 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
-@@ -617,7 +617,7 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
- 	case UI_SET_AUTO_OFF_MIN:
+@@ -629,5 +629,5 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  		st = settings_begin();
  		if (id == UI_SET_THEME) {
 -			settings_set_theme(st, (uint8_t)clamp16(value, 0, SETTINGS_THEME_BLACK_ORANGE));
 +			settings_set_theme(st, (uint8_t)clamp16(value, 0, SETTINGS_THEME_WAVEX));
  		} else if (id == UI_SET_ACCENT) {
  			st->accent = (uint8_t)((st->accent & ~SETTINGS_ACCENT_COLOR) |
- 					       clamp16(value, 0, SETTINGS_ACCENT_COLOR));
 diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
-index 90d317e..08803da 100644
+index 9d1e7b8..f9e9d30 100644
 --- a/docs/spec/settings-store.md
 +++ b/docs/spec/settings-store.md
-@@ -176,6 +176,7 @@ callsign. The own DMR ID is always the codeplug's.
- | VFO DMR privacy | Page 1 appends the Basic/Enhanced type for each VFO. Older saves use the legacy selection. |
+@@ -178,4 +178,5 @@ callsign. The own DMR ID is always the codeplug's.
  | Home appearance | Page 1 uses two reserved bytes after `rs_permit_style` for `home_flags` (zone hidden, compact dual watch, and channel number hidden during zone scan) and `home_text_color` (a palette index). An older record keeps the original appearance. |
  | Black/orange theme | `home_flags` bit 3 selects theme 4. The original theme byte keeps its two palette bits and the crash-contact bits above them; theme 4 stores Dark in the original palette bits so older firmware has a valid fallback. `settings_theme()` and `settings_set_theme()` handle both parts. The layout and existing field offsets do not change. |
 +| WaveX theme | `home_flags` bit 4 selects theme 5 (it clears bit 3, and Black/orange clears bit 4). Like theme 4 it stores Dark in the original palette bits for older firmware. |
  | Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. |
  | talk permit style | The appended `rs_permit_style` byte lets the owner pick a chirp or three beeps across modes. Zero keeps each mode's original behavior. The existing flags still store talk-permit enable and FM roger beep. |
- | visual style | Page 1: `classic_style` uses the first byte reserved after the VFO digital settings. Zero uses the build's default style. One uses RadioFoundry styling and boot artwork. Two uses the centered Home layout with RadioFoundry boot artwork. The appended byte `home_name_first` is 1 for a larger channel name on Pink Home, 0 for the default frequency emphasis. Older records read 0. |
 diff --git a/docs/spec/ui.md b/docs/spec/ui.md
-index d5d520f..7c13f92 100644
+index bd18594..092aa72 100644
 --- a/docs/spec/ui.md
 +++ b/docs/spec/ui.md
-@@ -91,6 +91,8 @@ Text is shortened with a middle ellipsis only as a last resort (P5 allows it for
- 
+@@ -92,4 +92,6 @@ Text is shortened with a middle ellipsis only as a last resort (P5 allows it for
  On builds with the Pink artwork, Settings > Display > Visual style also offers RadioFoundry and Centered Home.
  The Black/orange theme gives Home, menus, dialogs and numeric displays a black background and orange foreground.
 +
 +The WaveX theme (`UI_THEME_WAVEX`) takes the palette of the WaveX firmware (uv32-wavex/wavex-dm32, GPL-3.0): a black background, `#1C1C1E` cards, `#8E8E93` dim text, blue `#0A84FF` focus, green, orange and red for RX, warnings and TX. The status strip is never filled and the highlight color and Home text color do not apply. On color screens at least 200 x 280 (the 240 x 320 class) Home is drawn as two rounded cards (`draw_home_wavex`): the usual zone, channel, talk and chip rows, then CH / VFO, mode and (analog) SQ pills and a 12-segment meter with its S-units, in the first; the activity rows in the second. The rows are the ordinary Home functions drawn into each card through `gfx_viewport`. It overrides the Pink and Centered styles' Home. Smaller screens get the palette only.
  Its status strip stays black and its focused rows use a dark brown background with orange text. Status pills keep
  their state labels in inverse orange. It temporarily overrides Highlight color, Home text color and Filled status
- bar; those settings are dimmed without changing their saved values. Pink artwork is bypassed while this theme is
 diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
-index 67efdfe..c960dd4 100644
+index bb491e3..d0e2773 100644
 --- a/docs/user/17-settings.md
 +++ b/docs/user/17-settings.md
-@@ -61,7 +61,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
- |---|---|---|---|---|
+@@ -62,5 +62,5 @@ Some settings are on the menu before the feature behind them exists, or don't ap
  | Brightness | 10 to 100 %, steps of 10 | 100 % | Backlight brightness. Also in quick settings, tile 9 | Works |
  | Backlight Dim/Off | 5s/20s, 10s/40s, 30s/2m, 1m/4m, 2m/8m, 10s/dim, 30s/dim, 1m/dim, 2m/dim, Never | 30s/2m | Without a key press, the backlight dims to a fifth after the first time and goes off after the second. The "dim" choices dim and never go off | Works |
 -| Theme | Dark, Light, High contrast, Night (red), Black/orange | Dark | The screen colors. Black/orange gives black backgrounds with orange text and numbers, including menus. It uses a plain status bar and its own highlight and Home colors; the previous choices return when another theme is selected. Not on radios with a monochrome screen | Works |
 +| Theme | Dark, Light, High contrast, Night (red), Black/orange, WaveX | Dark | The screen colors. Black/orange gives black backgrounds with orange text and numbers, including menus. It uses a plain status bar and its own highlight and Home colors; the previous choices return when another theme is selected. WaveX uses the colors of the WaveX firmware (black, dark gray cards, blue highlight) and, on 240 x 320 screens such as the DM-32's, draws Home as two rounded cards: the channel with CH, mode and squelch pills and a signal meter, then the activity. Like Black/orange it sets its own highlight and status bar, and it replaces the visual style's Home. Not on radios with a monochrome screen | Works |
  | Highlight color | Default, Red, Orange, Yellow, Teal, Light blue, Purple, Pink | Default | The color of the selected row or tile and of the channel number on Home. Not on radios with a monochrome screen | Works |
  | Filled status bar | On, Off | On | Fills the top status line with the highlight color (light gray with Default, white in the high-contrast theme) and draws its text black. Not on radios with a monochrome screen | Works |
- | Visual style | Pink, RadioFoundry, Centered Home | Pink | Available on supported large color screens. Centered Home uses the existing themes and emphasizes the channel and talk target | Works |
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index e315c67..cb9cd81 100644
+index dcb53f7..f15e86f 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -5553,6 +5553,13 @@ static void test_ui_settings(void)
- 	CHECK(ui_svc_setting_set(UI_SET_HOME_ZONE, 0) && ui_svc_setting_set(UI_SET_SCAN_CHANNEL_NUMBER, 0) &&
+@@ -5554,4 +5554,11 @@ static void test_ui_settings(void)
  	      ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 1));
  	CHECK(ui_svc_setting_get(UI_SET_THEME) == SETTINGS_THEME_BLACK_ORANGE);
 +	// The sixth (WaveX) likewise, and nothing past it
@@ -623,13 +556,11 @@ index e315c67..cb9cd81 100644
 +	CHECK(ui_svc_setting_set(UI_SET_THEME, 99) && ui_svc_setting_get(UI_SET_THEME) == SETTINGS_THEME_WAVEX);
  	CHECK(ui_svc_setting_set(UI_SET_THEME, 0) && ui_svc_setting_get(UI_SET_THEME) == 0 &&
  	      ui_svc_setting_get(UI_SET_HOME_ZONE) == 0 && ui_svc_setting_get(UI_SET_SCAN_CHANNEL_NUMBER) == 0 &&
- 	      ui_svc_setting_get(UI_SET_HOME_COMPACT_DUAL) == 1);
 diff --git a/tests/host/settingsTest.c b/tests/host/settingsTest.c
-index 92f479f..1997fc3 100644
+index cf7d62d..00e2c83 100644
 --- a/tests/host/settingsTest.c
 +++ b/tests/host/settingsTest.c
-@@ -731,6 +731,17 @@ static void test_crash_bits(void)
- 		CHECK(s.home_flags == (SETTINGS_HOME_NO_ZONE | SETTINGS_HOME_COMPACT_DUAL | SETTINGS_HOME_NO_SCAN_NUMBER));
+@@ -735,4 +735,15 @@ static void test_crash_bits(void)
  		settings_set_theme(&s, SETTINGS_THEME_BLACK_ORANGE);
  	}
 +	// The sixth theme (WaveX) has its own bit: it and Black/orange replace each other, older firmware sees Dark, and
@@ -645,30 +576,24 @@ index 92f479f..1997fc3 100644
 +	      s.home_flags == (SETTINGS_HOME_NO_ZONE | SETTINGS_HOME_COMPACT_DUAL | SETTINGS_HOME_NO_SCAN_NUMBER));
  }
  
- // The Settings > Sound tones share sound_flags with the knob lock: each keeps its bits, and firmware from before the
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index 89ee9f8..36c7c6a 100644
+index c80dda8..4ca196c 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
-@@ -61,6 +61,7 @@
- //   channels:full       every channel number past the 40 holds one ("Far 41" ...), but every third: a list past 128
+@@ -62,4 +62,5 @@
  //   color:<name>        the highlight color (sim_color_find); strip:on|off  the filled status bar (Settings > Display)
  //   theme:<name>        the color theme (sim_theme_find: dark, light, high_contrast)
 +//   style:<n>           the visual style (UI_STYLE_*: 0 Pink, 1 RadioFoundry, 2 Centered, 3 Classic)
  //   splash              draw the boot screen (put it last: nothing redraws over it)
  //   splash:loader       the same splash as the stub entry draws it, while the flashing tools have the radio
- //   shot:<name>         save the screen (sim_set_shot_dir)
-@@ -191,7 +192,7 @@ int sim_text_x(const char *text)
- 
+@@ -196,5 +197,5 @@ int sim_text_x(const char *text)
  void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int clip[4], const char *s)
  {
 -	int vw = gfx_width(), vh = gfx_height();
 +	int vw = gfx_safe_width(), vh = gfx_safe_height();
  	if (kind == GFX_TRACE_CLEAR) {
  		layout_reset();
- 		return;
-@@ -209,10 +210,10 @@ void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int
- 			// Covered: no ink of the text (a pixel unlike the cell's background, its top-left corner) is left
+@@ -214,8 +215,8 @@ void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int
  			// outside the box, or none is under it (only the cell's blank margin is)
  			bool covers = true, touches = false;
 -			color_t paper = gfx_get_pixel(live[i].x0, live[i].y0);
@@ -679,9 +604,7 @@ index 89ee9f8..36c7c6a 100644
 +					if (gfx_safe_pixel(px, py) == paper)
  						continue;
  					bool in = px >= x0 && px < x1 && py >= y0 && py < y1;
- 					touches |= in;
-@@ -266,11 +267,11 @@ void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int
- 	// Invisible: a whole text (not one its box cuts) whose cells are one color after it is drawn, its ink the
+@@ -271,9 +272,9 @@ void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int
  	// color of what is under it (the high-contrast theme's white idle pill had white text)
  	if (x0 == x && y0 == y && x1 == x + w && y1 == y + h) {
 -		color_t c0 = gfx_get_pixel(x0, y0);
@@ -693,9 +616,7 @@ index 89ee9f8..36c7c6a 100644
 +				one = gfx_safe_pixel(px, py) == c0;
  		if (one)
  			issue("invisible", s, x, y, w, h, NULL);
- 	}
-@@ -4302,6 +4303,18 @@ static bool run_token(char *t, char *err, size_t len)
- 		advance(200);
+@@ -4362,4 +4363,16 @@ static bool run_token(char *t, char *err, size_t len)
  		return true;
  	}
 +	if (strcmp(t, "style") == 0 && arg != NULL) {
@@ -712,35 +633,29 @@ index 89ee9f8..36c7c6a 100644
 +	}
  	if (strcmp(t, "battery") == 0 && arg != NULL) {
  		battery = (uint8_t)atoi(arg);
- 		advance(1100);
-@@ -4431,7 +4444,7 @@ static bool run_token(char *t, char *err, size_t len)
- 	return press(t, false, err, len);
+@@ -4538,5 +4551,5 @@ static bool run_token(char *t, char *err, size_t len)
  }
  
 -const char *const sim_themes[SIM_THEME_COUNT] = { "dark", "light", "high_contrast", "night", "black_orange" };	// ui_theme_set's order
 +const char *const sim_themes[SIM_THEME_COUNT] = { "dark", "light", "high_contrast", "night", "black_orange", "wavex" };	// ui_theme_set's order
  
  int sim_theme_find(const char *name)
- {
 diff --git a/tests/host/sim/ui_sim.h b/tests/host/sim/ui_sim.h
 index def9f33..ec14b9d 100644
 --- a/tests/host/sim/ui_sim.h
 +++ b/tests/host/sim/ui_sim.h
-@@ -51,7 +51,7 @@ void sim_enable_crc_diag(void);
- bool sim_run(const char *script, char *err, size_t err_len);
+@@ -52,5 +52,5 @@ bool sim_run(const char *script, char *err, size_t err_len);
  // Color themes (Settings > Display), as ui_theme_set numbers them: "dark", "light", "high_contrast"; theme: in a
  // script. sim_theme_find: the number, or -1
 -#define SIM_THEME_COUNT	5
 +#define SIM_THEME_COUNT	6
  extern const char *const sim_themes[SIM_THEME_COUNT];
  int sim_theme_find(const char *name);
- // A highlight color by its gallery name (red, light_blue, ...; color: in a script): UI_ACCENT_*, or -1
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 5213c8e..a3ece4d 100644
+index 1c9bdd2..b3e2d8b 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -2625,6 +2625,63 @@ static void black_orange_checks(void)
- 		printf("# Black/orange selection, reboot, palettes and layouts checked [%s]\n", sizes[i]);
+@@ -2649,4 +2649,61 @@ static void black_orange_checks(void)
  	}
  }
 +
@@ -802,26 +717,21 @@ index 5213c8e..a3ece4d 100644
 +}
  #endif
  
- #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
-@@ -3083,11 +3140,13 @@ int main(int argc, char **argv)
-     (void)argc; (void)argv;
+@@ -3107,4 +3164,5 @@ int main(int argc, char **argv)
  #if CONFIG_UI_COLOR
      if (argc > 1 && !strcmp(argv[1], "--black-orange")) { black_orange_checks(); return fails != 0; }
 +    if (argc > 1 && !strcmp(argv[1], "--wavex")) { wavex_checks(); return fails != 0; }
  #endif
  #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
-     if (argc > 1 && !strcmp(argv[1], "--menu-icons")) { factory_menu_icon_checks(); return fails != 0; }
+@@ -3112,4 +3170,5 @@ int main(int argc, char **argv)
      if (argc > 1 && !strcmp(argv[1], "--classic")) {
  	black_orange_checks();
 +	wavex_checks();
  	factory_classic_checks();
  	factory_menu_icon_checks();
- 	factory_digital_checks();
-@@ -3101,6 +3160,7 @@ int main(int argc, char **argv)
- #endif
+@@ -3125,4 +3184,5 @@ int main(int argc, char **argv)
  #if CONFIG_UI_COLOR
  	black_orange_checks();
 +	wavex_checks();
  #endif
  	scan_and_dv_checks();
- #if CONFIG_DSTAR
