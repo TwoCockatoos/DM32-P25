@@ -1,0 +1,163 @@
+diff --git a/core/p25/p25_engine.c b/core/p25/p25_engine.c
+index add472c..95e0635 100644
+--- a/core/p25/p25_engine.c
++++ b/core/p25/p25_engine.c
+@@ -35,6 +35,13 @@ static bool wanted(const p25_engine_t *e, const p25_call_t *c)
+ static void rx_fields(p25_engine_t *e, const p25_call_t *c, bool start)
+ {
+ 	bool play = wanted(e, c) && (c->algid == P25_ALGID_CLEAR || c->decrypt);
++	bool key_wait = false;
++#if CONFIG_AIR_AES
++	// A late entry's talk group is unknown until its first LDU1: wanted() says no until then, so wait too
++	key_wait = !play && c->algid != P25_ALGID_CLEAR && !c->decrypt && e->cfg.enc_key != NULL &&
++		   ((c->late && !c->have_lc) || wanted(e, c)) &&
++		   (!c->have_alg || (c->algid == e->cfg.enc_alg && c->kid == e->cfg.enc_kid));
++#endif
+ 
+ #if CONFIG_P25_TRUNK
+ 	if (e->hooks.rx_call)
+@@ -44,6 +51,7 @@ static void rx_fields(p25_engine_t *e, const p25_call_t *c, bool start)
+ 	e->view.rx = *c;
+ 	e->view.rx_active = true;
+ 	e->view.rx_played = play;
++	e->view.rx_key_wait = key_wait;
+ 	if (start)
+ 		e->view.rx_calls++;
+ 	view_end(e);
+@@ -95,6 +103,7 @@ static void on_end(void *ctx)
+ 	view_begin(e);
+ 	e->view.rx_active = false;
+ 	e->view.rx_played = false;
++	e->view.rx_key_wait = false;
+ 	view_end(e);
+ 	if (e->played && e->hooks.rx_end)
+ 		e->hooks.rx_end(e->ctx);
+diff --git a/core/p25/p25_engine.h b/core/p25/p25_engine.h
+index 159c930..186e2c8 100644
+--- a/core/p25/p25_engine.h
++++ b/core/p25/p25_engine.h
+@@ -58,6 +58,9 @@ bool enc_tx;		// refuse PTT if this channel requires encryption and cannot encry
+ typedef struct {
+ 	bool rx_active;		// a call is being received (whether or not it is played)
+ 	bool rx_played;
++	// An encrypted call not played yet that this channel's key may still decrypt: its algorithm, key ID or message
++	// indicator is not in yet (a late entry learns them from its first LDU2). A scan waits for it as for a late entry
++	bool rx_key_wait;
+ 	p25_call_t rx;		// its fields; kept after it ends (the last call heard)
+ 	uint8_t tx;		// air_tx_state_t
+ 	uint32_t rx_calls, tx_calls;
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+index f3dfe4a..7750636 100644
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -930,6 +930,7 @@ bool radio_p25_poll(radio_p25_view_t *v)
+ 		n.flags |= RADIO_P25_RX;
+ 		if (ev.rx_played)
+ 			n.flags |= RADIO_P25_PLAYED;
++		n.key_wait = ev.rx_key_wait;
+ 	}
+ 	if ((ev.rx.have_alg || ev.rx_active) && ev.rx.algid != P25_ALGID_CLEAR) {
+ 		n.flags |= RADIO_P25_ENC;
+diff --git a/core/radio/radio_p25.h b/core/radio/radio_p25.h
+index 97aea75..8e85987 100644
+--- a/core/radio/radio_p25.h
++++ b/core/radio/radio_p25.h
+@@ -63,6 +63,7 @@ typedef struct {
+ 	uint8_t flags;		// RADIO_P25_*
+ 	uint8_t tx;		// air_tx_state_t of the engine
+ 	bool tx_encrypted_ready;	// an active encrypted voice configuration has its key
++	bool key_wait;		// the call is encrypted with this channel's key, whose decryption isn't ready yet (late entry)
+ 	uint8_t enc_alg;	// air algorithm id of the received call
+ 	uint16_t nac;
+ 	uint16_t rx_nac;	// the NAC received (the settings' rx_nac; 0xF7E: any)
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 9afeb38..c66b3c5 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7403,8 +7403,9 @@ static uint8_t air_heard(const radio_sm_t *sm)
+ 		const radio_p25_view_t *v = &sm->view.p25;
+ 		rx = (v->flags & RADIO_P25_RX) != 0;
+ 		played = (v->flags & RADIO_P25_PLAYED) != 0;
+-		// Only a late entry waits (the header gives the talk group): its link control isn't in while src is 0
+-		pending = (v->flags & (RADIO_P25_ENC | RADIO_P25_LATE)) == RADIO_P25_LATE && v->src == 0;
++		// Only a late entry waits (the header gives the talk group): its link control isn't in while src is 0.
++		// So does an encrypted call this channel's key may decrypt, until its algorithm, key ID and MI are in
++		pending = ((v->flags & (RADIO_P25_ENC | RADIO_P25_LATE)) == RADIO_P25_LATE && v->src == 0) || v->key_wait;
+ #endif
+ 	}
+ 	return !rx ? AIR_HEARD_NONE : played ? AIR_HEARD_PLAYED : pending ? AIR_HEARD_PENDING : AIR_HEARD_OTHER;
+diff --git a/tests/host/p25EngineTest.c b/tests/host/p25EngineTest.c
+index cba2be3..c6b3ce7 100644
+--- a/tests/host/p25EngineTest.c
++++ b/tests/host/p25EngineTest.c
+@@ -490,6 +490,8 @@ static void testAes(void)
+ 	CHECK(p25_engine_tx_prepare(&r[0].e), "late: queued");
+ 	prov[0].keyed = true;
+ 	CHECK(p25_engine_tx_go(&r[0].e), "late: go");
++	// A scan stop reads the view: until the call plays it must say "wait" (rx_key_wait), never "not for us"
++	bool waited = false, dropped = false, waits_after_play = false;
+ 	for (n = 0; n < 400; n++) {
+ 		if (n == 40)
+ 			begin(1, &rx, &hooks);		// a fresh receiver: it missed the header and the first LDUs
+@@ -499,12 +501,20 @@ static void testAes(void)
+ 			encode(&r[0], (uint8_t)(1 + (n & 1)));
+ 		step(0);
+ 		step(1);
++		if (n >= 40 && n < 100) {
++			p25_engine_view_t ev;
++			p25_engine_view(&r[1].e, &ev);
++			waited |= ev.rx_active && ev.rx_key_wait;
++			dropped |= ev.rx_active && !ev.rx_played && !ev.rx_key_wait;
++			waits_after_play |= ev.rx_played && ev.rx_key_wait;
++		}
+ 		if (p25_engine_tx_state(&r[0].e) == AIR_TX_DONE) {
+ 			prov[0].keyed = false;
+ 			p25_engine_tx_clear(&r[0].e);
+ 			break;
+ 		}
+ 	}
++	CHECK(waited && !dropped && !waits_after_play, "late entry with the key: scan waits (%d), never rejected before play (%d), no wait once played (%d)", waited, dropped, waits_after_play);
+ 	uint16_t foreign = 0, known = 0;
+ 	for (uint16_t i = 0; i < r[1].nvoice; i++) {
+ 		bool found = false;
+@@ -518,6 +528,40 @@ static void testAes(void)
+ 	}
+ 	CHECK(r[1].call.late && r[1].call.decrypt, "late entry: late %d decrypt %d", r[1].call.late, r[1].call.decrypt);
+ 	CHECK(known >= 50 && foreign <= 9, "late entry: %u frames are the sender's, %u are not (at most the LDU before the indicator)", known, foreign);
++
++	// 5. Late entry with another key id, and with no key: once the algorithm is known the scan is told to move on
++	for (uint8_t c = 0; c < 2; c++) {
++		rx.enc_kid = c == 0 ? 6 : 5;
++		rx.enc_key = c == 0 ? keyA : NULL;
++		begin(0, &tx, &hooks_aes);
++		begin(1, &rx, &hooks);
++		CHECK(p25_engine_tx_prepare(&r[0].e), "late reject: queued");
++		prov[0].keyed = true;
++		CHECK(p25_engine_tx_go(&r[0].e), "late reject: go");
++		bool ever = false;
++		p25_engine_view_t ev = { 0 };
++		for (n = 0; n < 100; n++) {
++			if (n == 40)
++				begin(1, &rx, &hooks);
++			encode(&r[0], (uint8_t)(1 + (n & 1)));
++			step(0);
++			step(1);
++			p25_engine_view(&r[1].e, &ev);
++			if (n >= 40 && c == 1)
++				ever |= ev.rx_key_wait;
++		}
++		CHECK(ev.rx_active && !ev.rx_played && !ev.rx_key_wait && !(c == 1 && ever),
++		      "late reject %s: active %d played %d wait %d", c == 0 ? "other kid" : "no key", ev.rx_active, ev.rx_played, ev.rx_key_wait);
++		p25_engine_tx_stop(&r[0].e);
++		for (n = 0; n < 60 && p25_engine_tx_state(&r[0].e) != AIR_TX_DONE; n++) {
++			step(0);
++			step(1);
++		}
++		prov[0].keyed = false;
++		p25_engine_tx_clear(&r[0].e);
++	}
++	rx.enc_key = keyA;
++	rx.enc_kid = 5;
+ }
+ #endif
+ 
