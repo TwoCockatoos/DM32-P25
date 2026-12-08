@@ -399,8 +399,10 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-ignore-stale-voice-terminator.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-encrypted-voice-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-fm-dmr-setup.patch', cwd=tree)
-	# Scan: a late-entered P25 call encrypted with the channel's key waits for its LDU2 instead of being skipped
-	run('git', 'apply', '--binary', PATCH_DIR / 'p25-scan-aes-late-entry.patch', cwd=tree)
+	# Scan: a late-entered P25 or NXDN call encrypted with the channel's key waits for decryption instead of being skipped
+	run('git', 'apply', '--binary', PATCH_DIR / 'scan-aes-late-entry.patch', cwd=tree)
+	# Settings > Display > Theme > WaveX: WaveX firmware colors and a card-style Home on 240 x 320 screens
+	run('git', 'apply', '--binary', PATCH_DIR / 'wavex-theme.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
