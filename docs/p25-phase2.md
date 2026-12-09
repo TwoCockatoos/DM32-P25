@@ -1,8 +1,18 @@
 # P25 Phase 2 (TDMA)
 
-**Status:** built and validated above the physical layer (`src/p25p2`). There is no Phase 2 physical layer for the
-DM-32, so the radio neither receives nor transmits Phase 2. A trunk channel ignores TDMA grants (it stays on the
-control channel) and refuses them for its own calls (`P25T_SU_DENY_BAND`).
+**Status:** receive on trunked channels is in the firmware (`integration/current/p25-phase2-rx.patch`, spec in the
+build tree's `docs/spec/p25-phase2-rx.md`), **untested on air**. A trunked channel follows group calls on two-slot
+voice channels: the outbound H-DQPSK is read through the soft modem's 8 kHz discriminator tap as a 4-level signal (a
+symbol's phase step is the discriminator output integrated over the symbol), a 5-tap LMS equalizer takes out the
+tap's band-edge spread, and the voice plays through the DMR AMBE+2 vocoder. Transmit is still not possible, and the
+inbound (H-CPM) is not built.
+
+The section below, "Why there is no physical layer", is about the chip's own modem and the routes for transmit. Its
+statement that the outbound "cannot be received through the FM discriminator at all" is not right: a differential
+phase modulation's step per symbol is the discriminator output integrated over that symbol. Simulated through the soft
+modem at the tap's assumed 3000 Hz band (`tests/host/p25p2EngineTest.c` in the build tree): about 0.3% voice parameter
+bit errors on a strong signal, 0.6% at 20 dB C/N, MAC PDUs 50-52 of 52. The tap's real band has not been measured; at
+about 2700 Hz or less the signal would not decode.
 
 ## Why there is no physical layer
 
