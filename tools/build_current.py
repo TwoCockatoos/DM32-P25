@@ -401,6 +401,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-fm-dmr-setup.patch', cwd=tree)
 	# Scan: a late-entered P25 call encrypted with the channel's key waits for its LDU2 instead of being skipped
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-scan-aes-late-entry.patch', cwd=tree)
+	# P25 Phase 2 receive on trunked channels (docs/spec/p25-phase2-rx.md in the tree): made against the full tree
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'p25-phase2-rx.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 

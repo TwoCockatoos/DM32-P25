@@ -1,0 +1,2724 @@
+--- a/hal/hal_air.h
++++ b/hal/hal_air.h
+@@ -17,7 +17,11 @@
+ #define AIR_CHUNK_SYMS_MAX	144	// one 30 ms record at 4800 symbols/s: the most a chunk holds, either direction
+ #define AIR_SOFT_OUTER		96	// soft value of a +3 symbol at the profile's deviation; +1 is a third of it
+ 
+-typedef enum { AIR_SHAPE_RRC, AIR_SHAPE_C4FM, AIR_SHAPE_GAUSS, AIR_SHAPE_NRZ } air_shape_t;
++// AIR_SHAPE_DQPSK_DISC: a differential QPSK signal (P25 Phase 2's H-DQPSK) read through an FM discriminator. The
++// phase step of a symbol is the discriminator's output integrated from one symbol center to the next, so the symbol
++// reads as a 4-level FSK one whose outer level (a 3 pi / 4 step) is 3/8 of the symbol rate in Hz. The step needs
++// only the band up to half the symbol rate, with the integrate and dump over a whole symbol as the receive filter
++typedef enum { AIR_SHAPE_RRC, AIR_SHAPE_C4FM, AIR_SHAPE_GAUSS, AIR_SHAPE_NRZ, AIR_SHAPE_DQPSK_DISC } air_shape_t;
+ typedef enum { AIR_TIMING_CONTINUOUS, AIR_TIMING_TDMA } air_timing_t;
+ 
+ // air_sync_t.flags
+--- a/core/air/air_softmodem.c
++++ b/core/air/air_softmodem.c
+@@ -79,13 +79,21 @@
+ 	return p->sync_any_syms ? p->sync_any_syms : p->sync_every_syms;
+ }
+ 
++// The lowest tap rate a profile can be resampled from. A differential phase signal integrated over a symbol needs its
++// band only up to half the symbol rate (the sinc interpolator passes 0.45 of the tap rate): 4/3 of the symbol rate
++static uint32_t min_rate(const air_profile_t *p)
++{
++	return p->shape == AIR_SHAPE_DQPSK_DISC ? (uint32_t)p->sym_rate * 4 / 3 : (uint32_t)p->sym_rate * 5 / 3;
++}
++
+ static bool rate_ok(const air_profile_t *p, uint32_t rate_hz, uint16_t *step, uint16_t *den)
+ {
+ 	uint32_t out = (uint32_t)p->sym_rate * SPS, g;
+ 
+ 	// Below 8 kHz a 4800 symbol/s signal does not fit; above twice the filtered rate the interpolator (which does
+ 	// not filter for the lower rate) would fold noise in
+-	if (!p->sym_rate || rate_hz < 8000 || rate_hz > 2 * out || rate_hz < (uint32_t)p->sym_rate * 5 / 3)
++	// (A differential phase signal read through a discriminator: from 4/3 of the symbol rate, see min_rate)
++	if (!p->sym_rate || rate_hz < 8000 || rate_hz > 2 * out || rate_hz < min_rate(p))
+ 		return false;
+ 	g = gcd32(rate_hz, out);
+ 	if (rate_hz / g + out / g > 0xFFFF)
+@@ -107,7 +115,7 @@
+ 		return 0;
+ 	// The band: up to a little past half the symbol rate, and down to where a run of one level still holds (four
+ 	// levels have no room for a sagging baseline)
+-	if (bb->rx_hi_hz < (uint32_t)p->sym_rate * 11 / 20)
++	if (bb->rx_hi_hz < (uint32_t)p->sym_rate * (p->shape == AIR_SHAPE_DQPSK_DISC ? 10u : 11u) / 20)
+ 		return 0;
+ 	if (bb->rx_lo_hz > p->sym_rate / (p->levels == 4 ? 100 : 20))
+ 		return 0;
+@@ -161,7 +169,7 @@
+ 	// one for a 2-level square pulse. Smooth the root raised cosine pulse over three interpolated samples.
+ 	// The discriminator has already filtered a binary Gaussian pulse. Use its reconstructed samples directly
+ 	// to preserve the short transitions in the sync patterns.
+-	m->box = (p->shape == AIR_SHAPE_C4FM || p->shape == AIR_SHAPE_NRZ) ? SPS :
++	m->box = (p->shape == AIR_SHAPE_C4FM || p->shape == AIR_SHAPE_NRZ || p->shape == AIR_SHAPE_DQPSK_DISC) ? SPS :
+ 		 (p->levels == 2 && p->shape == AIR_SHAPE_GAUSS) ? 1 : 3;
+ 	m->gain_known = counts_per_khz != 0;
+ 	if (m->gain_known) {
+--- a/core/p25/p25_follow.c
++++ b/core/p25/p25_follow.c
+@@ -367,11 +367,17 @@
+ 		refuse(f, P25_REFUSE_NO_IDEN, tg);
+ 		return false;
+ 	}
++	bool p2 = false;
++
+ 	if (i->flags & IDEN_TDMA) {
+ 		count(&f->view.tdma);
+-		reject_grant(f, P25_GRANT_REJECT_TDMA);
+-		refuse(f, P25_REFUSE_TDMA, tg);
+-		return false;
++		// A group call on a TDMA voice channel: the caller's Phase 2 receiver takes it, if it has one
++		p2 = !unit && (c->flags & P25_FOLLOW_PHASE2) && i->slots >= 2;
++		if (!p2) {
++			reject_grant(f, P25_GRANT_REJECT_TDMA);
++			refuse(f, P25_REFUSE_TDMA, tg);
++			return false;
++		}
+ 	}
+ 	f->view.state = P25_FOLLOW_VOICE;
+ 	f->view.voice_hz = hz;
+@@ -384,6 +390,13 @@
+ 	f->voice_heard = false;
+ 	f->t_call = f->t_good = now;
+ 	count(&f->view.follows);
++	if (p2) {
++		// The timeslot is the channel number's remainder by the slots per carrier (p25_chan_hz takes the carrier)
++		uint32_t slot = (uint32_t)((ch & 0xFFFu) % i->slots) & 1u;
++
++		tune(f, hz, P25_FOLLOW_TUNE_P2, (uint32_t)tg | slot << 16);
++		return true;
++	}
+ 	tune(f, hz, unit ? P25_FOLLOW_TUNE_UNIT : P25_FOLLOW_TUNE_GROUP, unit ? dst : tg);
+ 	return true;
+ }
+@@ -899,6 +912,39 @@
+ 	view_end(f);
+ }
+ 
++void p25_follow_resume(p25_follow_t *f, const p25_follow_t *parked, const p25_follow_cfg_t *cfg,
++		       const p25_follow_hooks_t *hooks, void *ctx)
++{
++	if (f != parked)
++		memcpy(f, parked, sizeof *f);
++	f->cfg = cfg;
++	f->hooks = hooks;
++	f->ctx = ctx;
++	f->tuning = false;
++	f->seq = 0;
++}
++
++void p25_follow_p2_end(p25_follow_t *f, uint8_t why, uint32_t now)
++{
++	static const uint8_t leave_why[] = {
++		[P25_P2_END_TERM] = LEAVE_TERM, [P25_P2_END_ENC] = LEAVE_ENC_VOICE,
++		[P25_P2_END_NO_VOICE] = LEAVE_NO_VOICE, [P25_P2_END_OTHER] = LEAVE_OTHER,
++	};
++
++	if (f->view.state != P25_FOLLOW_VOICE)
++		return;
++	view_begin(f);
++	if (why == P25_P2_END_TERM || why == P25_P2_END_OTHER)
++		f->voice_heard = true;	// (a call heard: its talk group's hold applies, as on a Phase 1 channel)
++	if (why == P25_P2_END_ENC) {
++		f->view.enc = true;
++		count(&f->view.enc_skip);
++		refuse(f, P25_REFUSE_ENC, f->view.tg);
++	}
++	leave(f, why < sizeof leave_why ? leave_why[why] : LEAVE_OTHER, now);
++	view_end(f);
++}
++
+ void p25_follow_retuned(p25_follow_t *f, uint32_t now)
+ {
+ 	view_begin(f);
+--- a/core/p25/p25_follow.h
++++ b/core/p25/p25_follow.h
+@@ -44,6 +44,9 @@
+ #define P25_FOLLOW_TX		0x10	// the transmit side: register, affiliate, ask for voice channels (unit_id set)
+ #define P25_FOLLOW_NO_REG	0x20	// ... without registering or affiliating: PTT asks at once
+ #define P25_FOLLOW_LIST_ONLY	0x40	// group grants match the RX list, without adding talk_group
++// Group grants on a two-slot (TDMA) voice channel are followed too: the caller receives them with a Phase 2 receiver
++// (P25_FOLLOW_TUNE_P2), the follower set aside meanwhile, and reports the call's end with p25_follow_p2_end
++#define P25_FOLLOW_PHASE2	0x80
+ 
+ // Access timers, ms (docs/spec/p25-trunking.md 5)
+ #define P25_ACC_SITE_MS		2000	// on a control channel without its site's identity yet: register anyway
+@@ -94,7 +97,8 @@
+ 
+ // Tune: a control channel (id 0), a group call (id = talk group), a unit to unit call (id = the called unit), or the
+ // voice channel granted to us (id = talk group; view.talk_hz is where we transmit)
+-enum { P25_FOLLOW_TUNE_CONTROL, P25_FOLLOW_TUNE_GROUP, P25_FOLLOW_TUNE_UNIT, P25_FOLLOW_TUNE_TALK };
++// P25_FOLLOW_TUNE_P2: a group call on a TDMA voice channel (P25_FOLLOW_PHASE2); id = talk group | timeslot << 16
++enum { P25_FOLLOW_TUNE_CONTROL, P25_FOLLOW_TUNE_GROUP, P25_FOLLOW_TUNE_UNIT, P25_FOLLOW_TUNE_TALK, P25_FOLLOW_TUNE_P2 };
+ 
+ typedef struct {
+ 	// Retune the receiver to hz. Units still in the pipe are of the old channel: call p25_follow_retuned once the
+@@ -246,6 +250,13 @@
+ void p25_follow_begin(p25_follow_t *f, const p25_follow_cfg_t *cfg, const p25_follow_hooks_t *hooks, void *ctx,
+ 		      uint32_t now);
+ void p25_follow_end(p25_follow_t *f);
++// A follower set aside while a Phase 2 call was received (a copy of it, taken after its P25_FOLLOW_TUNE_P2) back in
++// place: cfg, hooks and ctx are the caller's again (they may have moved). Then p25_follow_p2_end
++void p25_follow_resume(p25_follow_t *f, const p25_follow_t *parked, const p25_follow_cfg_t *cfg,
++		       const p25_follow_hooks_t *hooks, void *ctx);
++// The Phase 2 call the follower tuned to is over: back to the control channel. why: P25_P2_END_*
++enum { P25_P2_END_TERM, P25_P2_END_ENC, P25_P2_END_NO_VOICE, P25_P2_END_OTHER };
++void p25_follow_p2_end(p25_follow_t *f, uint8_t why, uint32_t now);
+ // The receiver is on the frequency of the last tune
+ void p25_follow_retuned(p25_follow_t *f, uint32_t now);
+ // A unit the receiver took (p25_engine_hooks_t.rx_unit), and a call's fields (rx_call)
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -25,8 +25,21 @@
+ #include "p25/p25_follow.h"
+ #include "codeplug/codeplug_kv.h"
+ #include "codeplug/codeplug_tag.h"
++#if CONFIG_P25_PHASE2
++#include "p25p2/p25p2_engine.h"
++#include "dmr/ambe/ambeVoice.h"
++#if CONFIG_NXDN && defined(HAL_VOCODER_LEND_BYTES)
++#include "radio/radio_nxdn.h"
++#define P2_MEM_NXDN	1	// the NXDN engine's own memory, idle while P25 runs (radio_nxdn_idle_mem)
++#else
++#define P2_MEM_NXDN	0	// (without a lending vocoder NXDN borrows P25's memory, which P25 takes back after a call)
++#endif
++#endif
+ 
+ #define P25_GROUPS_MAX (2u * CODEPLUG_LIST_LEN)
++#if CONFIG_P25_PHASE2
++static bool p2_can(void);
++#endif
+ 
+ // A trunked channel's follower (docs/spec/p25-trunking.md 7) and what it runs on. The provider's task hands it units
+ // and calls, the radio task ticks it and carries out its retunes; the two never run it at once (enter_* below)
+@@ -466,6 +479,10 @@
+ 						  .tdma = l->iden[i].type == P25_IDEN_TDMA };
+ 	c->iden = t->iden;
+ 	c->hold_ms = (uint32_t)l->sys.hold_s * 1000u;	// 0: no hold
++#if CONFIG_P25_PHASE2
++	if (p2_can())
++		c->flags |= P25_FOLLOW_PHASE2;
++#endif
+ 
+ 	memset(cfg, 0, sizeof(*cfg));
+ 	cfg->silence = SILENCE;
+@@ -481,6 +498,256 @@
+ #endif
+ }
+ 
++#if CONFIG_P25_PHASE2
++// ── Phase 2 calls (docs/spec/p25-phase2-rx.md) ──
++// A group call the follower takes on a two-slot voice channel. The P25 voice path runs in the vocoder's state block
++// (hal_vocoder_t.lend), and the AMBE+2 vocoder needs that block back to play Phase 2 voice, so for the call P25 stops:
++// the follower is set aside in memory an idle mode lends (NXDN's engine's), the Phase 2 receiver runs there, and the
++// voice goes to the DMR voice path (ambeVoice.h). At the call's end P25 starts again on the same channel and the
++// follower takes up where it was, back on its control channel
++typedef struct {
++	p25_follow_t parked;
++	p25p2_engine_t eng;
++} p25_p2_mem_t;
++
++#if !P2_MEM_NXDN
++static p25_p2_mem_t p2_own;
++#endif
++static p25_p2_mem_t *p2m;		// while a Phase 2 call runs (P25's own memory is the vocoder's then)
++static const p25_p2_mem_t *resume;	// for radio_p25_begin: the follower to take up again, and why the call ended
++static uint8_t resume_why;
++#define P2_GRACE_MS	1000	// on the voice channel this long without a voice frame: the call is not there
++#define P2_LOST_MS	1000	// a call heard, then no frame for this long: over
++static struct {
++	channel_t ch;			// what radio_p25_begin was given last, to begin again after a call
++	uint16_t number;
++	uint32_t own_id;
++	uint32_t hz;			// the call's voice channel, talk group and timeslot
++	uint16_t tg;
++	uint8_t slot;
++	bool skip_enc;
++	uint32_t t_begin, t_frame;
++	uint32_t frames_seen;
++	// From the provider's task
++	volatile uint32_t frames;
++	volatile uint32_t src;
++	volatile bool enc, called, voice_on;
++	volatile uint8_t end_req;	// 1 + P25_P2_END_*, 0 none
++} p2;
++
++static p25_p2_mem_t *p2_mem(void)
++{
++	size_t len = 0;
++#if P2_MEM_NXDN
++	void *m = radio_nxdn_idle_mem(&len);
++#else
++	void *m = &p2_own;
++
++	len = sizeof(p2_own);
++#endif
++	if (m == NULL || len < sizeof(p25_p2_mem_t) || ((uintptr_t)m % _Alignof(p25_p2_mem_t)) != 0)
++		return NULL;
++	return m;
++}
++
++// Whether this board can take Phase 2 calls: the receiver fits its provider, and a vocoder plays AMBE+2
++static bool p2_can(void)
++{
++	return board.air != NULL && p25p2_engine_fit(board.air) != 0 && board.vocoder != NULL &&
++	       board.vocoder->present != NULL && board.vocoder->present() && p2_mem() != NULL;
++}
++
++// Receiver hooks (provider's task)
++static void p2_call(uint16_t tg, uint32_t src, bool enc, void *ctx)
++{
++	(void)ctx;
++	if (tg != 0 && tg != p2.tg) {
++		p2.end_req = 1 + P25_P2_END_OTHER;	// the slot carries another call now
++		return;
++	}
++	p2.called = true;
++	if (src != 0)
++		p2.src = src;
++	if (enc)
++		p2.enc = true;	// (MAC_PTT says so; a later Group Voice Channel User message may leave it out)
++	if (enc && p2.skip_enc)
++		p2.end_req = 1 + P25_P2_END_ENC;
++}
++
++static void p2_voice(const uint8_t vcw[P2_VCW_BYTES], void *ctx)
++{
++	const dmr_voice_sink_t *s = ambeVoiceSink();
++
++	(void)ctx;
++	if (!p2.voice_on) {
++		if (s->begin != NULL)
++			s->begin(NULL, s->ctx);
++		p2.voice_on = true;
++	}
++	s->frame(vcw, s->ctx);
++	p2.frames++;
++}
++
++static void p2_ended(void *ctx)
++{
++	(void)ctx;
++	if (p2.called || p2.frames != 0)
++		p2.end_req = 1 + P25_P2_END_TERM;
++}
++
++static const p25p2_engine_hooks_t p2_hooks = { p2_call, p2_voice, p2_ended };
++
++static void count(const p25_engine_view_t *ev);
++static void settings_view(radio_p25_view_t *n);
++
++static void p2_stats_add(const p25p2_stats_t *st)
++{
++	stats.p2_frames += st->vcws - st->enc_vcws;
++	stats.p2_enc_frames += st->enc_vcws;
++	stats.p2_bursts += st->bursts;
++	stats.p2_mac_ok += st->mac_ok;
++	stats.p2_mac_bad += st->mac_bad;
++	stats.p2_sync_losses += st->sync_losses;
++}
++
++// The call is over: the receiver and the voice stop, P25 starts again and the follower goes back to its control
++// channel
++static void p2_finish(uint8_t why)
++{
++	p25_p2_mem_t *pm = p2m;
++
++	p25p2_engine_end(&pm->eng);	// the provider calls nothing after its close
++	p2_stats_add(&pm->eng.st);
++	if (p2.voice_on) {
++		const dmr_voice_sink_t *s = ambeVoiceSink();
++
++		if (s->end != NULL)
++			s->end(s->ctx);
++		p2.voice_on = false;
++	}
++	ambeVoiceStop();
++	stats.p2_ends[why & 3u]++;
++	resume = pm;
++	resume_why = why;
++	p2m = NULL;
++	if (!radio_p25_begin(&p2.ch, p2.number, p2.own_id))
++		stats.p2_fails++;
++	resume = NULL;
++}
++
++// Radio task, from trunk_service: the follower asked for a Phase 2 call (P25_FOLLOW_TUNE_P2). True when P25 has
++// stopped for it (m is the vocoder's again); false: not now (the provider's task is inside the follower: the next
++// turn), or it can't be taken (the follower is told, as for a voice channel that never answered)
++static bool p2_start(p25_mem_t *m, uint8_t want)
++{
++	static const subtone_t no_tone = { TONE_NONE, 0 };
++	p25_trunk_t *t = &m->trunk;
++	p25_p2_mem_t *pm = p2_mem();
++	uint32_t now = hal_millis(), wacn, hz = t->hz, id = t->id;
++	uint16_t sysid, nac;
++	p25_engine_view_t ev;
++
++	if (!enter(&t->in_radio, &t->in_prov))
++		return false;
++	t->done = want;
++	wacn = t->f.view.wacn <= 0xFFFFFu ? t->f.view.wacn : t->cfg.wacn;
++	sysid = t->f.view.sysid <= 0xFFFu ? t->f.view.sysid : t->cfg.sysid;
++	nac = t->f.view.nac;
++	// The scrambler needs the system's identity: until the control channel has given it (or the codeplug has it)
++	// the call can't be decoded
++	if (pm == NULL || wacn == 0 || wacn > 0xFFFFFu || sysid == 0 || sysid > 0xFFFu || nac == 0 || nac > 0xFFFu ||
++	    hz == 0 || !board_in_band(hz, false) || radio_listen_band(hz)) {
++		stats.p2_fails++;
++		p25_follow_retuned(&t->f, now);
++		p25_follow_p2_end(&t->f, P25_P2_END_NO_VOICE, now);
++		leave(&t->in_radio);
++		return false;
++	}
++	memcpy(&pm->parked, &t->f, sizeof(t->f));
++	leave(&t->in_radio);
++	p2.skip_enc = (t->cfg.flags & P25_FOLLOW_SKIP_ENC) != 0;
++	p2.hz = hz;
++	p2.tg = (uint16_t)id;
++	p2.slot = (uint8_t)((id >> 16) & 1u);
++	p2.frames = p2.frames_seen = 0;
++	p2.src = 0;
++	p2.enc = p2.called = p2.voice_on = false;
++	p2.end_req = 0;
++	p2.t_begin = p2.t_frame = now;
++	// P25 stops: its engine, its voice path, its memory back to the vocoder
++	p25_engine_end(&m->eng);
++	p25_engine_view(&m->eng, &ev);
++	count(&ev);
++#if CONFIG_IMBE
++	p25VoiceEnd();
++#endif
++	mem = NULL;
++	p2m = pm;
++	stats.p2_calls++;
++	stats.trunk_retunes++;
++	board.radio->rx(hz, RADIO_BW_12K5, &no_tone);
++	ambeVoiceStart();
++	if (!p25p2_engine_begin(&pm->eng, board.air, wacn, sysid, nac, p2.slot, &p2_hooks, NULL)) {
++		stats.p2_fails++;
++		p2_finish(P25_P2_END_NO_VOICE);
++	}
++	return true;
++}
++
++// Radio task, every tick while a Phase 2 call runs: its end, then the view
++static bool p2_poll(radio_p25_view_t *v)
++{
++	radio_p25_view_t n;
++	uint32_t now = hal_millis(), frames = p2.frames;
++	uint8_t req = p2.end_req;
++
++	if (frames != p2.frames_seen) {
++		p2.frames_seen = frames;
++		p2.t_frame = now;
++	}
++	if (req != 0) {
++		p2_finish((uint8_t)(req - 1));
++		return true;
++	}
++	if (frames == 0 && !p2.called && now - p2.t_begin >= P2_GRACE_MS) {
++		p2_finish(P25_P2_END_NO_VOICE);
++		return true;
++	}
++	if ((frames != 0 || p2.called) && now - p2.t_frame >= (frames != 0 ? P2_LOST_MS : 2 * P2_GRACE_MS)) {
++		p2_finish(P25_P2_END_OTHER);
++		return true;
++	}
++	if (now - p2.t_begin >= P25_FOLLOW_CALL_MAX_MS) {
++		p2_finish(P25_P2_END_OTHER);
++		return true;
++	}
++	memset(&n, 0, sizeof(n));
++	n.flags = RADIO_P25_ON;
++	if (now - p2.t_frame < 200u && frames != 0)
++		n.flags |= RADIO_P25_RX | RADIO_P25_PLAYED;
++	if (p2.enc)
++		n.flags |= RADIO_P25_ENC;
++	n.trunk = RADIO_P25_TRUNK_VOICE;
++	n.control_nac = p2m->parked.view.nac;
++	n.control_hz = p2m->parked.view.cc_hz;
++	n.voice_hz = p2.hz;
++	n.nac = p2m->parked.view.nac;
++	n.src = p2.src;
++	n.dst = p2.tg;
++	n.twhy = twhy;
++	settings_view(&n);
++	tview.seq++;
++	__atomic_signal_fence(__ATOMIC_SEQ_CST);
++	tview.v.src = p2.src;
++	tview.v.enc = p2.enc;
++	__atomic_signal_fence(__ATOMIC_SEQ_CST);
++	tview.seq++;
++	bool changed = memcmp(&n, v, sizeof(n)) != 0;
++	*v = n;
++	return changed;
++}
++#endif
++
+ // Radio task: a retune the follower asked is carried out (the receiver, the engine's squelch for a group call, the
+ // engine told), then the follower is told and ticked. From begin and every tick
+ static void trunk_service(p25_mem_t *m)
+@@ -494,6 +761,15 @@
+ 
+ 		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+ 		uint32_t hz = t->hz;
++#if CONFIG_P25_PHASE2
++		if (t->what == P25_FOLLOW_TUNE_P2) {
++			if (p2_start(m, want))
++				return;		// P25 stopped for the call: m is the vocoder's now
++			if (t->done != want)
++				return;		// the provider's task was inside the follower: the next turn
++			goto ticked;		// refused: the follower was told
++		}
++#endif
+ 		p25_engine_cfg_t c = m->eng.cfg;
+ 
+ 		c.rx_tgid = t->what == P25_FOLLOW_TUNE_GROUP || t->what == P25_FOLLOW_TUNE_TALK ? (uint16_t)t->id : 0u;
+@@ -509,6 +785,9 @@
+ 		p25_engine_retuned(&m->eng);
+ 		t->owed = true;
+ 	}
++#if CONFIG_P25_PHASE2
++ticked:
++#endif
+ 	if (!enter(&t->in_radio, &t->in_prov))
+ 		return;
+ 	if (t->owed) {
+@@ -565,8 +844,8 @@
+ 	p25_trunk_t *t;
+ 	uint8_t why = RADIO_P25T_WHY_OFF;
+ 
+-	if (!radio_p25_trunked())
+-		return why;
++	if (!radio_p25_trunked() || mem == NULL)
++		return why;		// (a Phase 2 call: receive only, PTT waits for the control channel)
+ 	t = &mem->trunk;
+ 	if (down) {
+ 		why = WHY[p25_follow_can_talk(&tview.v, t->cfg.flags)];
+@@ -584,7 +863,7 @@
+ {
+ 	p25_trunk_t *t;
+ 
+-	if (!radio_p25_trunked())
++	if (!radio_p25_trunked() || mem == NULL)
+ 		return RADIO_P25T_FAIL;
+ 	t = &mem->trunk;
+ 	if (t->ptt_done != t->ptt_seq)
+@@ -617,7 +896,7 @@
+ 
+ void radio_p25_trunk_talk_end(void)
+ {
+-	if (radio_p25_trunked())
++	if (radio_p25_trunked() && mem != NULL)
+ 		mem->trunk.talk_end = true;
+ }
+ 
+@@ -625,7 +904,7 @@
+ {
+ 	p25_trunk_t *t;
+ 
+-	if (!radio_p25_trunked())
++	if (!radio_p25_trunked() || mem == NULL)
+ 		return 0;
+ 	t = &mem->trunk;
+ 	return t->burst_done != t->burst_want ? t->burst_hz : 0;
+@@ -714,6 +993,12 @@
+ 	const p25_engine_hooks_t *hooks = &no_voice;
+ 
+ 	radio_p25_end();
++#if CONFIG_P25_PHASE2
++	if (ch != &p2.ch)
++		p2.ch = *ch;
++	p2.number = number;
++	p2.own_id = own_id;
++#endif
+ 	stats.begins++;
+ 	mem = mem_get();
+ 	if (mem == NULL || board.air == NULL || p25_engine_fit(board.air) == 0) {
+@@ -775,7 +1060,14 @@
+ #if CONFIG_MONITOR_SCAN
+ 		if (discover) rx_hooks = &discover_hooks;
+ #endif
+-		p25_follow_begin(&t->f, &t->cfg, rx_hooks, t, hal_millis());
++#if CONFIG_P25_PHASE2
++		if (resume != NULL) {
++			// Back from a Phase 2 call: the follower as it was, then back to its control channel
++			p25_follow_resume(&t->f, &resume->parked, &t->cfg, rx_hooks, t);
++			p25_follow_p2_end(&t->f, resume_why, hal_millis());
++		} else
++#endif
++			p25_follow_begin(&t->f, &t->cfg, rx_hooks, t, hal_millis());
+ 	}
+ #endif
+ 	if (!p25_engine_begin(&mem->eng, board.air, &cfg, hooks, NULL)) {
+@@ -831,6 +1123,26 @@
+ {
+ 	p25_engine_view_t ev;
+ 
++#if CONFIG_P25_PHASE2
++	if (p2m != NULL) {
++		// Left during a Phase 2 call: the receiver and the voice stop, P25 does not start again
++		p25p2_engine_end(&p2m->eng);
++		p2_stats_add(&p2m->eng.st);
++		if (p2.voice_on) {
++			const dmr_voice_sink_t *s = ambeVoiceSink();
++
++			if (s->end != NULL)
++				s->end(s->ctx);
++			p2.voice_on = false;
++		}
++		ambeVoiceStop();
++		p2m = NULL;
++		tview.seq++;
++		tview.v.state = P25_FOLLOW_OFF;
++		tview.seq++;
++		return;
++	}
++#endif
+ 	if (mem == NULL) {
+ 		return;
+ 	}
+@@ -854,6 +1166,10 @@
+ 
+ bool radio_p25_running(void)
+ {
++#if CONFIG_P25_PHASE2
++	if (p2m != NULL)
++		return true;
++#endif
+ 	return mem != NULL;
+ }
+ 
+@@ -901,6 +1217,10 @@
+ 	p25_engine_view_t ev;
+ 	radio_p25_view_t n;
+ 
++#if CONFIG_P25_PHASE2
++	if (mem == NULL && p2m != NULL)
++		return p2_poll(v);
++#endif
+ 	if (mem == NULL) {
+ 		n = *v;		// the last call heard stays
+ 		n.flags = 0;
+@@ -919,6 +1239,10 @@
+ 	if (trunk)
+ 		trunk_service(mem);
+ #endif
++#if CONFIG_P25_PHASE2
++	if (mem == NULL)	// trunk_service stopped P25 for a Phase 2 call
++		return p2m != NULL ? p2_poll(v) : false;
++#endif
+ #if CONFIG_IMBE
+ 	p25VoicePoll();
+ #endif
+@@ -986,6 +1310,10 @@
+ bool radio_p25_trunked(void)
+ {
+ #if CONFIG_P25_TRUNK
++#if CONFIG_P25_PHASE2
++	if (p2m != NULL)
++		return true;
++#endif
+ 	return mem != NULL && trunk;
+ #else
+ 	return false;
+--- a/core/radio/radio_p25.h
++++ b/core/radio/radio_p25.h
+@@ -92,6 +92,8 @@
+ 	uint32_t trunk_retunes, trunk_untuned, trunk_skips;
+ 	// Inbound bursts the follower asked: sent, and refused by the radio's transmit checks
+ 	uint32_t trunk_bursts, trunk_burst_refused;
++	// Phase 2 calls (CONFIG_P25_PHASE2): taken, the ones that could not start, and what their receivers decoded
++	uint32_t p2_calls, p2_fails, p2_ends[4], p2_frames, p2_enc_frames, p2_bursts, p2_mac_ok, p2_mac_bad, p2_sync_losses;
+ } radio_p25_stats_t;
+ 
+ #if CONFIG_P25
+--- a/core/radio/radio_nxdn.c
++++ b/core/radio/radio_nxdn.c
+@@ -657,6 +657,15 @@
+ 	return eng != NULL;
+ }
+ 
++#if !NXDN_MEM_SHARED
++// Our engine's memory while NXDN is off (one air mode at a time): P25 Phase 2 receive borrows it (radio_p25.c)
++void *radio_nxdn_idle_mem(size_t *len)
++{
++	*len = sizeof(own_mem);
++	return eng == NULL ? &own_mem : NULL;
++}
++#endif
++
+ void radio_nxdn_retuned(void)
+ {
+ 	if (eng != NULL)
+--- a/core/radio/radio_nxdn.h
++++ b/core/radio/radio_nxdn.h
+@@ -12,6 +12,7 @@
+ #define RADIO_NXDN_H
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include "config.h"
+ #include "codeplug/codeplug.h"
+@@ -113,6 +114,8 @@
+ bool radio_nxdn_begin(const channel_t *ch, uint16_t number);
+ void radio_nxdn_end(void);
+ bool radio_nxdn_running(void);
++// The NXDN engine's own memory while NXDN is off, NULL while it runs or when it has none of its own (it borrows P25's)
++void *radio_nxdn_idle_mem(size_t *len);
+ void radio_nxdn_retuned(void);
+ // The settings changed: the engine takes them (not while transmitting). A new rate starts the engine over
+ void radio_nxdn_apply(const channel_t *ch, uint16_t number);
+--- a/core/debuglink/debuglink_view_p25.c
++++ b/core/debuglink/debuglink_view_p25.c
+@@ -55,6 +55,17 @@
+ 	dl_text(t, "p25.lc_fail=%u\np25.es_fail=%u\np25.rx_chunks=%u\np25.tx_underruns=%u\np25.tx_syms=%u\n",
+ 		(unsigned)c.lc_fail, (unsigned)c.es_fail, (unsigned)c.rx_chunks, (unsigned)c.tx_underruns,
+ 		(unsigned)c.tx_syms);
++#if CONFIG_P25_PHASE2
++	// Phase 2 calls: taken, refused, how they ended (term, encrypted, no voice, other), and what was decoded. The MAC
++	// PDUs that failed against those that held say how well the tap carries the signal (docs/spec/p25-phase2-rx.md)
++	dl_text(t, "p25p2.calls=%u\np25p2.fails=%u\np25p2.end_term=%u\np25p2.end_enc=%u\np25p2.end_no_voice=%u\n",
++		(unsigned)c.p2_calls, (unsigned)c.p2_fails, (unsigned)c.p2_ends[0], (unsigned)c.p2_ends[1],
++		(unsigned)c.p2_ends[2]);
++	dl_text(t, "p25p2.end_other=%u\np25p2.frames=%u\np25p2.enc_frames=%u\np25p2.bursts=%u\np25p2.mac_ok=%u\n",
++		(unsigned)c.p2_ends[3], (unsigned)c.p2_frames, (unsigned)c.p2_enc_frames, (unsigned)c.p2_bursts,
++		(unsigned)c.p2_mac_ok);
++	dl_text(t, "p25p2.mac_bad=%u\np25p2.sync_losses=%u\n", (unsigned)c.p2_mac_bad, (unsigned)c.p2_sync_losses);
++#endif
+ #if CONFIG_IMBE
+ 	p25_voice_stats_t vs;
+ 
+--- a/core/config.h
++++ b/core/config.h
+@@ -401,6 +401,10 @@
+ #ifndef CONFIG_P25_TRUNK
+ #define CONFIG_P25_TRUNK		0
+ #endif
++// P25 Phase 2 receive on a trunked channel's two-slot voice channels (core/p25p2, docs/spec/p25-phase2-rx.md)
++#ifndef CONFIG_P25_PHASE2
++#define CONFIG_P25_PHASE2		0
++#endif
+ #ifndef CONFIG_AIR_RAW
+ #define CONFIG_AIR_RAW			0
+ #endif
+@@ -625,6 +629,9 @@
+ #if CONFIG_P25_TRUNK && !CONFIG_P25
+ #error "CONFIG_P25_TRUNK needs CONFIG_P25"
+ #endif
++#if CONFIG_P25_PHASE2 && !CONFIG_P25_TRUNK
++#error "CONFIG_P25_PHASE2 needs CONFIG_P25_TRUNK"
++#endif
+ #if CONFIG_NXDN && !CONFIG_DMR
+ #error "CONFIG_NXDN needs CONFIG_DMR (its voice is the DMR vocoder's)"
+ #endif
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -365,6 +365,10 @@
+ # channel grants followed, and where the system allows it registration, voice requests and transmit on the grant
+ # (core/p25/p25_follow.c, docs/spec/p25-trunking.md). Needs P25
+ CONFIG_P25_TRUNK ?= $(CONFIG_P25)
++# P25 Phase 2 receive: a trunked channel follows group calls on two-slot (TDMA) voice channels too, their H-DQPSK
++# read through the soft modem's discriminator tap and decoded above the physical layer, the voice played by the AMBE+2
++# vocoder (core/p25p2, docs/spec/p25-phase2-rx.md). Receive only. Needs P25_TRUNK, AIR and a vocoder
++CONFIG_P25_PHASE2 ?= $(if $(filter y,$(CONFIG_DMR)),$(CONFIG_P25_TRUNK),n)
+ # the GPS status screen: satellites on a sky plot and signal bars, fix quality, grid locator (core/position/nmea_sky.c,
+ # core/ui/ui_gps.c, docs/spec/position.md 3). Needs GPS; off, Tools > Position is a page of text
+ CONFIG_GPS_SKY ?= $(CONFIG_GPS)
+@@ -374,7 +378,7 @@
+ 
+ FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS STARTUP_PIN SCAN DUAL_WATCH BEEP DIGITAL_RX_TRIM FM_TX_TONES DTMF \
+-	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200
++	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_PHASE2 P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200
+ 
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+@@ -491,6 +495,7 @@
+ $(if $(and $(call feature_on,AIR_AES),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_AES=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
+ $(if $(and $(call feature_on,P25_DES),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_DES=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
+ $(if $(and $(call feature_on,P25_TRUNK),$(if $(call feature_on,P25),,x)),$(error CONFIG_P25_TRUNK=y needs CONFIG_P25=y))
++$(if $(and $(call feature_on,P25_PHASE2),$(if $(call feature_on,P25_TRUNK),,x)),$(error CONFIG_P25_PHASE2=y needs CONFIG_P25_TRUNK=y))
+ $(if $(and $(call feature_on,P25),$(if $(call feature_on,DMR),,x)),$(error CONFIG_P25=y needs CONFIG_DMR=y (its talk groups are the codeplug's contacts)))
+ $(if $(and $(call feature_on,NXDN),$(if $(call feature_on,DMR),,x)),$(error CONFIG_NXDN=y needs CONFIG_DMR=y (its voice is the DMR vocoder's)))
+ $(if $(and $(call feature_on,M17_HIFI_DEC),$(if $(call feature_on,M17),,x)),$(error CONFIG_M17_HIFI_DEC=y needs CONFIG_M17=y))
+--- a/Makefile
++++ b/Makefile
+@@ -112,6 +112,9 @@
+ ifeq ($(CONFIG_P25),y)
+ CORE_DIRS += core/p25
+ endif
++ifeq ($(CONFIG_P25_PHASE2),y)
++CORE_DIRS += core/p25p2
++endif
+ ifeq ($(CONFIG_NXDN),y)
+ CORE_DIRS += core/nxdn
+ endif
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -236,6 +236,14 @@
+ airSoftmodemTest: airSoftmodemTest.c $(CORE)/air/air_softmodem.c $(CORE)/air/air_softmodem.h $(CORE)/dsp/fxp.h $(CORE)/air/air_framer.c $(P25) $(YSF) $(FEC) $(ROOT)/hal/hal_baseband.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ airSoftmodemTest.c $(CORE)/air/air_softmodem.c $(CORE)/air/air_framer.c $(P25) $(YSF) $(FEC) -lm
+ 
++# P25 Phase 2 receive (core/p25p2): a site's outbound through a discriminator tap's band into the soft modem
++TESTS   += p25p2EngineTest
++P25P2   := $(CORE)/p25p2/p2.c $(CORE)/p25p2/p2_mac.c $(CORE)/p25p2/p2_rx.c $(CORE)/p25p2/p25p2_engine.c
++p25p2EngineTest: p25p2EngineTest.c p25p2_tx.c p25p2_tx.h $(P25P2) $(wildcard $(CORE)/p25p2/*.h) $(CORE)/air/air_softmodem.c \
++                 $(CORE)/dmr/ambe/ambeFec.c $(ROOT)/hal/hal_air.h
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -o $@ p25p2EngineTest.c p25p2_tx.c $(P25P2) $(CORE)/air/air_softmodem.c \
++		$(CORE)/dmr/ambe/ambeFec.c -lm
++
+ airFramerTest: airFramerTest.c $(CORE)/air/air_framer.c $(CORE)/air/air_framer.h $(CORE)/air/air_syms.h $(ROOT)/hal/hal_air.h
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ airFramerTest.c $(CORE)/air/air_framer.c
+ 
+@@ -326,6 +334,7 @@
+ 	./m17VoiceTestUp | tail -1
+ 	./codec2HifiDecTest | tail -1
+ 	./p25TrunkTest
++	./p25p2EngineTest | tail -1
+ 	./p25VoiceTest
+ 	./digitalRxAgcTest
+ 	./hrc6000AirTest
+--- a/tests/host/p25TrunkTest.c
++++ b/tests/host/p25TrunkTest.c
+@@ -990,6 +990,98 @@
+ 
+ // Zero is "any" for WACN and System ID (docs/user-guide.md: "0 hears any (receive only)"): a system with a real
+ // identity is held, and zero in one field does not make the other one any
++// Phase 2 (P25_FOLLOW_PHASE2): a group grant on a two-slot channel tunes P25_FOLLOW_TUNE_P2 with its timeslot; the
++// caller sets the follower aside for the call, takes it up again (p25_follow_resume) and reports the end
++static void testFollowPhase2(void)
++{
++	static const p25_follow_cc_t cc[] = { { .hz = HZ_CC1, .site = 3 } };
++	static p25_follow_t f, parked;
++	p25_follow_cfg_t cfg = { .wacn = WACN, .sysid = SYSID, .nac = NAC, .flags = P25_FOLLOW_ALL_GROUPS | P25_FOLLOW_PHASE2,
++				 .ncc = 1, .cc = cc };
++	p25_follow_cfg_t moved;
++	uint8_t b[P25_TSBK_BYTES];
++	p25_follow_view_t v;
++	unsigned n;
++
++	ntunes = 0;
++	now_ms = 1000;
++	cc_alive = false;
++	p25_follow_begin(&f, &cfg, &fhooks, NULL, now_ms);
++	retune(&f);
++	mk_net(b, WACN, SYSID);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_CONTROL, "p2: control channel held");
++	// Identifier 2: two slots a carrier, 12.5 kHz. Channel 0x2007 is carrier 3, timeslot 1
++	mk_iden(b, P25_OP_IDEN_UP_TDMA, 2, 3, 769006250, 100);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	n = ntunes;
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x2007, 4321, 77);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	v = view(&f);
++	CHECK(v.state == P25_FOLLOW_VOICE && v.tg == 4321 && v.tdma == 1 && ntunes == n + 1 &&
++	      tunes[n].what == P25_FOLLOW_TUNE_P2 && tunes[n].id == (4321u | 1u << 16) && tunes[n].hz == 769006250u + 3 * 12500u,
++	      "p2: grant followed: what %u id %x hz %u", tunes[n].what, (unsigned)tunes[n].id, (unsigned)tunes[n].hz);
++	// Without the flag the same grant is refused (as before)
++	{
++		static p25_follow_t g;
++		p25_follow_cfg_t c2 = cfg;
++
++		c2.flags &= (uint8_t)~P25_FOLLOW_PHASE2;
++		p25_follow_begin(&g, &c2, &fhooks, NULL, now_ms);
++		retune(&g);
++		mk_net(b, WACN, SYSID);
++		p25_follow_tsbk(&g, b, NAC, now_ms);
++		mk_iden(b, P25_OP_IDEN_UP_TDMA, 2, 3, 769006250, 100);
++		p25_follow_tsbk(&g, b, NAC, now_ms);
++		mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x2007, 4321, 77);
++		p25_follow_tsbk(&g, b, NAC, now_ms);
++		CHECK(view(&g).state == P25_FOLLOW_CONTROL && view(&g).refused == P25_REFUSE_TDMA, "p2: refused without the flag");
++	}
++	// The caller sets it aside, the memory is reused, then it comes back with its configuration somewhere else
++	retune(&f);
++	memcpy(&parked, &f, sizeof f);
++	memset(&f, 0xA5, sizeof f);
++	moved = cfg;
++	now_ms += 5000;
++	p25_follow_resume(&f, &parked, &moved, &fhooks, NULL);
++	n = ntunes;
++	p25_follow_p2_end(&f, P25_P2_END_TERM, now_ms);
++	v = view(&f);
++	CHECK(v.state == P25_FOLLOW_CONTROL && v.cc_hz == HZ_CC1 && ntunes == n + 1 && tunes[n].hz == HZ_CC1 &&
++	      tunes[n].what == P25_FOLLOW_TUNE_CONTROL && f.cfg == &moved, "p2: back on the control channel");
++	retune(&f);
++	// The ended call's updates are not followed again ...
++	mk_grant(b, P25_OP_GRP_V_UPDT, 0, 0x2007, 4321, 0);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_CONTROL && ntunes == n + 1, "p2: its updates not rejoined");
++	// ... a new call is
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x2006, 555, 78);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	v = view(&f);
++	CHECK(v.state == P25_FOLLOW_VOICE && ntunes == n + 2 && tunes[n + 1].id == 555u, "p2: next call, slot 0: id %x",
++	      (unsigned)tunes[n + 1].id);
++	retune(&f);
++	// Encrypted on the voice channel: back, counted
++	p25_follow_p2_end(&f, P25_P2_END_ENC, now_ms);
++	v = view(&f);
++	CHECK(v.state == P25_FOLLOW_CONTROL && v.enc_skip == 1 && v.refused == P25_REFUSE_ENC, "p2: encrypted");
++	retune(&f);
++	// A voice channel that never answered: back, and its grants left alone for a while
++	now_ms += 3000;
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x2004, 556, 79);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	retune(&f);
++	p25_follow_p2_end(&f, P25_P2_END_NO_VOICE, now_ms);
++	retune(&f);
++	n = ntunes;
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x2004, 556, 79);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_CONTROL && ntunes == n, "p2: a channel that did not answer waits");
++	// Not on a voice channel: nothing happens
++	p25_follow_p2_end(&f, P25_P2_END_TERM, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_CONTROL && ntunes == n, "p2: an end off a voice channel is ignored");
++}
++
+ static void testFollowZeroAny(void)
+ {
+ 	static const p25_follow_cc_t cc[] = { { .hz = HZ_CC1, .site = 3 } };
+@@ -2008,6 +2100,7 @@
+ 	testFollowHand();
+ 	testGrantRecovery();
+ 	testFollowZeroAny();
++	testFollowPhase2();
+ 	testFollowOptions();
+ 	testAccess();
+ 	testAccessEarlyAnswers();
+--- a/core/p25p2/p2.c
++++ b/core/p25p2/p2.c
+@@ -0,0 +1,481 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* p2.h: P25 Phase 2 channel coding. Field positions and code parameters follow OP25's p25p2_tdma.cc and
++ * apps/tdma (isch.py, duid.py, lfsr.py) and dsd-fme's p25p2_frame.c / p25p2_xcch.c; the code here is new. */
++#include "p2.h"
++#include <string.h>
++
++#include "p2_tables.inc"
++
++/* ---- ISCH and DUID ---- */
++
++uint64_t p2_isch_encode(uint8_t value)
++{
++    uint64_t cw = P2_ISCH_C0;
++    for (unsigned i = 0; i < 9; i++)
++        if ((value >> (8 - i)) & 1u) cw ^= p2_isch_rows[i];
++    return cw;
++}
++
++static unsigned popcount64(uint64_t v)
++{
++    unsigned n = 0;
++    for (; v; v &= v - 1) n++;
++    return n;
++}
++
++int p2_isch_decode(uint64_t cw, uint8_t *errors)
++{
++    unsigned best = 41;
++    int value = -1;
++    cw &= UINT64_C(0xFFFFFFFFFF);
++    if (cw == P2_S_ISCH) {
++        if (errors) *errors = 0;
++        return -2;
++    }
++    for (unsigned v = 0; v < 128; v++) {
++        unsigned d = popcount64(cw ^ p2_isch_encode((uint8_t)v));
++        if (d < best) {
++            best = d;
++            value = (int)v;
++        }
++    }
++    if (best > 7) return -1;   /* (40,9,16): 7 correctable */
++    if (errors) *errors = (uint8_t)best;
++    return value;
++}
++
++/* (8,4) code: generator rows 10001101 01001011 00101110 00010111 (OP25 apps/tdma/duid.py) */
++static const uint8_t duid_rows[4] = { 0x8D, 0x4B, 0x2E, 0x17 };
++
++uint8_t p2_duid_encode(uint8_t duid)
++{
++    uint8_t cw = 0;
++    for (unsigned i = 0; i < 4; i++)
++        if ((duid >> (3 - i)) & 1u) cw ^= duid_rows[i];
++    return cw;
++}
++
++int p2_duid_decode(uint8_t cw)
++{
++    for (unsigned d = 0; d < 16; d++)
++        if (popcount64((uint64_t)(cw ^ p2_duid_encode((uint8_t)d))) <= 1) return (int)d;
++    return -1;
++}
++
++/* ---- scrambling ---- */
++
++void p2_mask(uint32_t wacn, uint16_t sysid, uint16_t nac, uint8_t mask[P2_MASK_BYTES])
++{
++    /* TIA-102.BBAC figure 7.1 as dsd-fme implements it: x^44 + x^40 + x^35 + x^29 + x^24 + x^10 + 1 taps */
++    uint64_t r = p2_mask_seed(wacn, sysid, nac);
++    memset(mask, 0, P2_MASK_BYTES);
++    for (unsigned i = 0; i < 4320; i++) {
++        if ((r >> 43) & 1u) mask[i >> 3] |= (uint8_t)(0x80u >> (i & 7u));
++        uint64_t fb = ((r >> 33) ^ (r >> 19) ^ (r >> 14) ^ (r >> 8) ^ (r >> 3) ^ (r >> 43)) & 1u;
++        r = ((r << 1) | fb) & ((UINT64_C(1) << 44) - 1);
++    }
++}
++
++uint64_t p2_mask_seed(uint32_t wacn, uint16_t sysid, uint16_t nac)
++{
++    return (uint64_t)(wacn & 0xFFFFFu) << 24 | (uint64_t)(sysid & 0xFFFu) << 12 | (nac & 0xFFFu);
++}
++
++void p2_mask_burst(uint64_t seed, unsigned burst, uint8_t out[P2_SLICE_BYTES])
++{
++    /* The same sequence as p2_mask, run up to burst b's payload: its 160 dibits from sequence dibit 180 b + 10.
++     * Up to 4320 steps a burst (30 ms) instead of 540 bytes held for the superframe */
++    uint64_t r = seed;
++    unsigned first = 2u * (180u * (burst % P2_SUPERFRAME_BURSTS) + 10u);
++    memset(out, 0, P2_SLICE_BYTES);
++    for (unsigned i = 0; i < first + 2u * P2_PAYLOAD_DIBITS; i++) {
++        if (i >= first && ((r >> 43) & 1u)) out[(i - first) >> 3] |= (uint8_t)(0x80u >> ((i - first) & 7u));
++        uint64_t fb = ((r >> 33) ^ (r >> 19) ^ (r >> 14) ^ (r >> 8) ^ (r >> 3) ^ (r >> 43)) & 1u;
++        r = ((r << 1) | fb) & ((UINT64_C(1) << 44) - 1);
++    }
++}
++
++/* ---- GF(64) Reed-Solomon (63,35) ---- */
++
++enum { NN = 63, NROOTS = 28, KK = 35, A0 = 63 };
++static uint8_t alpha_to[64], index_of[64], genpoly[NROOTS + 1];
++static bool rs_ready;
++
++static unsigned modnn(unsigned x)
++{
++    while (x >= NN) x -= NN;
++    return x;
++}
++
++static void rs_init(void)
++{
++    if (rs_ready) return;
++    unsigned sr = 1;
++    for (unsigned i = 0; i < NN; i++) {
++        index_of[sr] = (uint8_t)i;
++        alpha_to[i] = (uint8_t)sr;
++        sr <<= 1;
++        if (sr & 0x40u) sr ^= 0x43u;
++    }
++    index_of[0] = A0;
++    alpha_to[A0] = 0;
++    /* g(x) = prod (x - alpha^(1+i)), i = 0..27, kept in index form */
++    uint8_t g[NROOTS + 1] = { 1 };
++    for (unsigned i = 0, root = 1; i < NROOTS; i++, root++) {
++        g[i + 1] = 1;
++        for (unsigned j = i; j > 0; j--)
++            g[j] = g[j] ? (uint8_t)(g[j - 1] ^ alpha_to[modnn(index_of[g[j]] + root)]) : g[j - 1];
++        g[0] = alpha_to[modnn(index_of[g[0]] + root)];
++    }
++    for (unsigned i = 0; i <= NROOTS; i++) genpoly[i] = index_of[g[i]];
++    rs_ready = true;
++}
++
++void p2_rs_encode(uint8_t cw[63])
++{
++    rs_init();
++    uint8_t *parity = cw + KK;
++    memset(parity, 0, NROOTS);
++    for (unsigned i = 0; i < KK; i++) {
++        uint8_t fb = index_of[(cw[i] & 63u) ^ parity[0]];
++        if (fb != A0) {
++            for (unsigned j = 1; j < NROOTS; j++) parity[j] ^= alpha_to[modnn(fb + genpoly[NROOTS - j])];
++        }
++        memmove(parity, parity + 1, NROOTS - 1);
++        parity[NROOTS - 1] = fb != A0 ? alpha_to[modnn(fb + genpoly[0])] : 0;
++    }
++}
++
++int p2_rs_decode(uint8_t cw[63], const uint8_t *erasures, unsigned n_eras)
++{
++    rs_init();
++    if (n_eras > NROOTS) return -1;
++    uint8_t s[NROOTS], lambda[NROOTS + 1], b[NROOTS + 1], t[NROOTS + 1], omega[NROOTS + 1];
++    uint8_t root[NROOTS], loc[NROOTS];
++    /* syndromes: r(alpha^(1+i)), symbol 0 the highest degree */
++    bool zero = true;
++    for (unsigned i = 0; i < NROOTS; i++) {
++        uint8_t v = 0;
++        for (unsigned j = 0; j < NN; j++) {
++            v = v ? alpha_to[modnn(index_of[v] + i + 1)] : 0;
++            v ^= cw[j] & 63u;
++        }
++        s[i] = index_of[v];
++        zero &= v == 0;
++    }
++    if (zero) return 0;
++    /* erasure locator */
++    memset(lambda, 0, sizeof lambda);
++    lambda[0] = 1;
++    for (unsigned i = 0; i < n_eras; i++) {
++        uint8_t u = (uint8_t)modnn(NN - 1 - erasures[i]);
++        for (unsigned j = i + 1; j > 0; j--) {
++            uint8_t tmp = index_of[lambda[j - 1]];
++            if (tmp != A0) lambda[j] ^= alpha_to[modnn(u + tmp)];
++        }
++    }
++    for (unsigned i = 0; i <= NROOTS; i++) b[i] = index_of[lambda[i]];
++    /* Berlekamp-Massey */
++    unsigned r = n_eras, el = n_eras;
++    while (++r <= NROOTS) {
++        uint8_t discr = 0;
++        for (unsigned i = 0; i < r; i++)
++            if (lambda[i] && s[r - i - 1] != A0) discr ^= alpha_to[modnn(index_of[lambda[i]] + s[r - i - 1])];
++        uint8_t dr = index_of[discr];
++        if (dr == A0) {
++            memmove(b + 1, b, NROOTS);
++            b[0] = A0;
++        } else {
++            t[0] = lambda[0];
++            for (unsigned i = 0; i < NROOTS; i++)
++                t[i + 1] = b[i] != A0 ? (uint8_t)(lambda[i + 1] ^ alpha_to[modnn(dr + b[i])]) : lambda[i + 1];
++            if (2 * el <= r + n_eras - 1) {
++                el = r + n_eras - el;
++                for (unsigned i = 0; i <= NROOTS; i++)
++                    b[i] = lambda[i] == 0 ? A0 : (uint8_t)modnn(index_of[lambda[i]] - dr + NN);
++            } else {
++                memmove(b + 1, b, NROOTS);
++                b[0] = A0;
++            }
++            memcpy(lambda, t, sizeof lambda);
++        }
++    }
++    unsigned deg_lambda = 0;
++    for (unsigned i = 0; i <= NROOTS; i++) {
++        lambda[i] = index_of[lambda[i]];
++        if (lambda[i] != A0) deg_lambda = i;
++    }
++    /* Chien search (Karn): root[] the exponents i with lambda(alpha^i) = 0, loc[] the code word index */
++    uint8_t reg[NROOTS + 1];
++    memcpy(reg + 1, lambda + 1, NROOTS);
++    unsigned count = 0;
++    for (unsigned i = 1; i <= NN; i++) {
++        uint8_t q = 1;
++        for (unsigned j = deg_lambda; j > 0; j--)
++            if (reg[j] != A0) {
++                reg[j] = (uint8_t)modnn(reg[j] + j);
++                q ^= alpha_to[reg[j]];
++            }
++        if (q) continue;
++        root[count] = (uint8_t)i;
++        loc[count] = (uint8_t)(i - 1);
++        if (++count == deg_lambda) break;
++    }
++    if (deg_lambda == 0 || count != deg_lambda) return -1;
++    /* omega = s(x) lambda(x) mod x^NROOTS, index form */
++    unsigned deg_omega = deg_lambda - 1;
++    for (unsigned i = 0; i <= deg_omega; i++) {
++        uint8_t tmp = 0;
++        for (int j = (int)i; j >= 0; j--)
++            if (s[i - (unsigned)j] != A0 && lambda[j] != A0) tmp ^= alpha_to[modnn(s[i - (unsigned)j] + lambda[j])];
++        omega[i] = index_of[tmp];
++    }
++    /* Forney, first root 1: e = omega(X^-1) / lambda'(X^-1) */
++    for (int j = (int)count - 1; j >= 0; j--) {
++        uint8_t num1 = 0, den = 0;
++        for (int i = (int)deg_omega; i >= 0; i--)
++            if (omega[i] != A0) num1 ^= alpha_to[modnn(omega[i] + (unsigned)i * root[j] % NN)];
++        unsigned top = deg_lambda < NROOTS - 1 ? deg_lambda : NROOTS - 1;
++        for (int i = (int)(top & ~1u); i >= 0; i -= 2)
++            if (lambda[i + 1] != A0) den ^= alpha_to[modnn(lambda[i + 1] + (unsigned)i * root[j] % NN)];
++        if (den == 0) return -1;
++        if (num1) cw[loc[j]] ^= alpha_to[modnn(index_of[num1] + NN - index_of[den])];
++    }
++    return (int)count;
++}
++
++/* ---- CRC-12 ---- */
++
++uint16_t p2_crc12(const uint8_t *bytes, unsigned bits)
++{
++    uint16_t crc = 0;
++    for (unsigned i = 0; i < bits; i++) {
++        unsigned bit = (bytes[i >> 3] >> (7 - (i & 7u))) & 1u;
++        unsigned top = (crc >> 11) & 1u;
++        crc = (uint16_t)((crc << 1) & 0xFFFu);
++        if (top ^ bit) crc ^= 0x897u;
++    }
++    return crc ^ 0xFFFu;
++}
++
++/* ---- payload fields ---- */
++
++static const struct { uint8_t at, n; } sacch_runs[3] = { { 1, 36 }, { 38, 84 }, { 123, 36 } };
++static const struct { uint8_t at, n; } facch_runs[4] = { { 1, 36 }, { 38, 31 }, { 90, 32 }, { 123, 36 } };
++
++static unsigned field_dibits(bool facch, unsigned k)
++{
++    /* the k-th dibit of the field -> payload index */
++    unsigned n = facch ? 4 : 3;
++    for (unsigned i = 0; i < n; i++) {
++        unsigned at = facch ? facch_runs[i].at : sacch_runs[i].at, len = facch ? facch_runs[i].n : sacch_runs[i].n;
++        if (k < len) return at + k;
++        k -= len;
++    }
++    return 0;
++}
++
++static unsigned get_bits(const uint8_t *b, unsigned at, unsigned n)
++{
++    unsigned v = 0;
++    for (unsigned i = 0; i < n; i++) v = v << 1 | ((b[(at + i) >> 3] >> (7 - ((at + i) & 7u))) & 1u);
++    return v;
++}
++
++static void put_bits(uint8_t *b, unsigned at, unsigned n, unsigned v)
++{
++    for (unsigned i = 0; i < n; i++) {
++        unsigned bit = (v >> (n - 1 - i)) & 1u, p = at + i;
++        if (bit) b[p >> 3] |= (uint8_t)(0x80u >> (p & 7u));
++        else b[p >> 3] &= (uint8_t)~(0x80u >> (p & 7u));
++    }
++}
++
++/* SACCH: 30 data hex bits at 5..34, parity 35..56 sent; FACCH: 26 at 9..34, parity 35..53 sent */
++#define XCCH_FIRST(f) ((f) ? 9u : 5u)
++#define XCCH_SENT(f) ((f) ? 45u : 52u)
++
++void p2_xcch_encode(bool facch, const uint8_t *pdu, uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    unsigned pdu_bits = facch ? 144 : 168;
++    uint8_t data[24] = { 0 };
++    memcpy(data, pdu, pdu_bits / 8);
++    put_bits(data, pdu_bits, 12, p2_crc12(pdu, pdu_bits));
++    uint8_t cw[63] = { 0 };
++    unsigned first = XCCH_FIRST(facch);
++    for (unsigned i = 0; i < (pdu_bits + 12) / 6; i++) cw[first + i] = (uint8_t)get_bits(data, 6 * i, 6);
++    p2_rs_encode(cw);
++    for (unsigned h = 0; h < XCCH_SENT(facch); h++) {
++        unsigned v = cw[first + h];
++        for (unsigned d = 0; d < 3; d++) payload[field_dibits(facch, 3 * h + d)] = (uint8_t)((v >> (4 - 2 * d)) & 3u);
++    }
++}
++
++int p2_xcch_decode(bool facch, const uint8_t payload[P2_PAYLOAD_DIBITS], uint8_t *pdu)
++{
++    uint8_t cw[63] = { 0 }, eras[18];
++    unsigned first = XCCH_FIRST(facch), sent = XCCH_SENT(facch), n = 0;
++    for (unsigned h = 0; h < sent; h++) {
++        unsigned v = 0;
++        for (unsigned d = 0; d < 3; d++) v = v << 2 | (payload[field_dibits(facch, 3 * h + d)] & 3u);
++        cw[first + h] = (uint8_t)v;
++    }
++    /* as OP25: the shortened and the punctured symbols are erasures */
++    for (unsigned i = 0; i < first; i++) eras[n++] = (uint8_t)i;
++    for (unsigned i = first + sent; i < 63; i++) eras[n++] = (uint8_t)i;
++    int fixed = p2_rs_decode(cw, eras, n);
++    if (fixed < 0) return -1;
++    for (unsigned i = 0; i < first; i++)
++        if (cw[i]) return -1;   /* a shortened symbol decoded nonzero: not a code word of ours */
++    unsigned pdu_bits = facch ? 144 : 168;
++    uint8_t data[24] = { 0 };
++    for (unsigned i = 0; i < (pdu_bits + 12) / 6; i++) put_bits(data, 6 * i, 6, cw[first + i]);
++    if (get_bits(data, pdu_bits, 12) != p2_crc12(data, pdu_bits)) return -1;
++    memcpy(pdu, data, pdu_bits / 8);
++    fixed -= (int)n;
++    return fixed < 0 ? 0 : fixed;
++}
++
++/* ---- ESS ---- */
++
++void p2_ess_encode(uint8_t algid, uint16_t keyid, const uint8_t mi[9], uint8_t hex[P2_ESS_HEX])
++{
++    uint8_t bits[12];
++    bits[0] = algid;
++    bits[1] = (uint8_t)(keyid >> 8);
++    bits[2] = (uint8_t)keyid;
++    memcpy(bits + 3, mi, 9);
++    uint8_t cw[63] = { 0 };
++    for (unsigned i = 0; i < 16; i++) cw[19 + i] = (uint8_t)get_bits(bits, 6 * i, 6);
++    p2_rs_encode(cw);
++    memcpy(hex, cw + 19, P2_ESS_HEX);
++}
++
++int p2_ess_decode(uint8_t hex[P2_ESS_HEX], uint8_t *algid, uint16_t *keyid, uint8_t mi[9])
++{
++    /* shortened by 19: those symbols are known zeros (as OP25's ezpwd RS<63,35> decode of ESS-B, ESS-A) */
++    uint8_t cw[63] = { 0 };
++    memcpy(cw + 19, hex, P2_ESS_HEX);
++    int fixed = p2_rs_decode(cw, NULL, 0);
++    if (fixed < 0) return -1;
++    for (unsigned i = 0; i < 19; i++)
++        if (cw[i]) return -1;
++    memcpy(hex, cw + 19, P2_ESS_HEX);
++    uint8_t bits[12] = { 0 };
++    for (unsigned i = 0; i < 16; i++) put_bits(bits, 6 * i, 6, cw[19 + i]);
++    *algid = bits[0];
++    *keyid = (uint16_t)(bits[1] << 8 | bits[2]);
++    memcpy(mi, bits + 3, 9);
++    return fixed;
++}
++
++/* ---- voice bursts ---- */
++
++static const uint8_t vcw_at[4] = { 1, 38, 86, 123 };
++
++static void put_vcw(const uint8_t v[P2_VCW_BYTES], uint8_t *payload)
++{
++    for (unsigned i = 0; i < 36; i++) payload[i] = (uint8_t)((v[i >> 2] >> (6 - 2 * (i & 3u))) & 3u);
++}
++
++static void get_vcw(const uint8_t *payload, uint8_t v[P2_VCW_BYTES])
++{
++    memset(v, 0, P2_VCW_BYTES);
++    for (unsigned i = 0; i < 36; i++) v[i >> 2] |= (uint8_t)((payload[i] & 3u) << (6 - 2 * (i & 3u)));
++}
++
++static void put_hex(uint8_t *payload, unsigned at, uint8_t h)
++{
++    payload[at] = (uint8_t)((h >> 4) & 3u);
++    payload[at + 1] = (uint8_t)((h >> 2) & 3u);
++    payload[at + 2] = (uint8_t)(h & 3u);
++}
++
++static uint8_t get_hex(const uint8_t *payload, unsigned at)
++{
++    return (uint8_t)((payload[at] & 3u) << 4 | (payload[at + 1] & 3u) << 2 | (payload[at + 2] & 3u));
++}
++
++void p2_4v_encode(const uint8_t vcw[4][P2_VCW_BYTES], const uint8_t essb[4], uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    for (unsigned k = 0; k < 4; k++) put_vcw(vcw[k], payload + vcw_at[k]);
++    for (unsigned k = 0; k < 4; k++) put_hex(payload, 74 + 3 * k, essb[k]);
++}
++
++void p2_4v_decode(const uint8_t payload[P2_PAYLOAD_DIBITS], uint8_t vcw[4][P2_VCW_BYTES], uint8_t essb[4])
++{
++    for (unsigned k = 0; k < 4; k++) get_vcw(payload + vcw_at[k], vcw[k]);
++    for (unsigned k = 0; k < 4; k++) essb[k] = get_hex(payload, 74 + 3 * k);
++}
++
++static unsigned essa_at(unsigned i)
++{
++    return i < 16 ? 74 + 3 * i : 123 + 3 * (i - 16);
++}
++
++void p2_2v_encode(const uint8_t vcw[2][P2_VCW_BYTES], const uint8_t essa[28], uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    put_vcw(vcw[0], payload + 1);
++    put_vcw(vcw[1], payload + 38);
++    for (unsigned i = 0; i < 28; i++) put_hex(payload, essa_at(i), essa[i]);
++}
++
++void p2_2v_decode(const uint8_t payload[P2_PAYLOAD_DIBITS], uint8_t vcw[2][P2_VCW_BYTES], uint8_t essa[28])
++{
++    get_vcw(payload + 1, vcw[0]);
++    get_vcw(payload + 38, vcw[1]);
++    for (unsigned i = 0; i < 28; i++) essa[i] = get_hex(payload, essa_at(i));
++}
++
++/* ---- bursts ---- */
++
++static const uint8_t duid_at[4] = { 0, 37, 122, 159 };
++
++static bool is_duid_pos(unsigned p)
++{
++    return p == 0 || p == 37 || p == 122 || p == 159;
++}
++
++void p2_burst_build(uint64_t isch, uint8_t duid, const uint8_t payload[P2_PAYLOAD_DIBITS], const uint8_t *mask,
++                    unsigned burst, uint8_t out[P2_BURST_DIBITS])
++{
++    for (unsigned i = 0; i < P2_ISCH_DIBITS; i++) out[i] = (uint8_t)((isch >> (38 - 2 * i)) & 3u);
++    bool scramble = mask && p2_duid_scrambled(duid);
++    for (unsigned p = 0; p < P2_PAYLOAD_DIBITS; p++) {
++        uint8_t d = payload[p] & 3u;
++        if (scramble && !is_duid_pos(p)) d ^= p2_mask_dibit(mask, 180u * burst + 10u + p);
++        out[P2_ISCH_DIBITS + p] = d;
++    }
++    uint8_t cw = p2_duid_encode(duid);
++    for (unsigned k = 0; k < 4; k++) out[P2_ISCH_DIBITS + duid_at[k]] = (uint8_t)((cw >> (6 - 2 * k)) & 3u);
++}
++
++int p2_burst_parse(const uint8_t in[P2_BURST_DIBITS], const uint8_t *mask, unsigned burst,
++                   uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    const uint8_t *p = in + P2_ISCH_DIBITS;
++    uint8_t cw = (uint8_t)((p[0] & 3u) << 6 | (p[37] & 3u) << 4 | (p[122] & 3u) << 2 | (p[159] & 3u));
++    int duid = p2_duid_decode(cw);
++    bool scramble = duid >= 0 && mask && p2_duid_scrambled((uint8_t)duid);
++    for (unsigned i = 0; i < P2_PAYLOAD_DIBITS; i++) {
++        uint8_t d = p[i] & 3u;
++        if (scramble && !is_duid_pos(i)) d ^= p2_mask_dibit(mask, 180u * burst + 10u + i);
++        payload[i] = d;
++    }
++    return duid;
++}
++
++int p2_burst_parse_slice(const uint8_t in[P2_BURST_DIBITS], const uint8_t slice[P2_SLICE_BYTES],
++                         uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    const uint8_t *p = in + P2_ISCH_DIBITS;
++    uint8_t cw = (uint8_t)((p[0] & 3u) << 6 | (p[37] & 3u) << 4 | (p[122] & 3u) << 2 | (p[159] & 3u));
++    int duid = p2_duid_decode(cw);
++    bool scramble = duid >= 0 && p2_duid_scrambled((uint8_t)duid);
++    for (unsigned i = 0; i < P2_PAYLOAD_DIBITS; i++) {
++        uint8_t d = p[i] & 3u;
++        if (scramble && !is_duid_pos(i)) d ^= (uint8_t)((slice[i >> 2] >> (6 - 2 * (i & 3u))) & 3u);
++        payload[i] = d;
++    }
++    return duid;
++}
+--- a/core/p25p2/p2.h
++++ b/core/p25p2/p2.h
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* P25 Phase 2 (TDMA) above the physical layer: the channel coding of the
++ * outbound timeslots (TIA-102.BBAC structure, as OP25 and dsd-fme decode it;
++ * docs/p25-phase2.md, docs/protocol-sources.json).
++ *
++ * The air stream is 6000 dibits/s. A superframe is 12 bursts of 180 dibits
++ * (30 ms): a 20-dibit ISCH, then a 160-dibit payload. Bursts 0-9 alternate
++ * logical channel 0 and 1; bursts 10 and 11 carry the SACCH of channel 1 and
++ * 0. The ISCH before bursts 2, 3, 6, 7, 10 and 11 is the S-ISCH sync word; the
++ * others (I-ISCH) carry the burst's channel and location in the superframe.
++ *
++ * A payload: DUID dibits at 0, 37, 122 and 159 (an (8,4) code, never
++ * scrambled) around the fields:
++ *   4V     voice code words at 1, 38, 86, 123 (36 dibits each), ESS-B at 74 (12)
++ *   2V     voice code words at 1, 38, ESS-A at 74-121 and 123-158 (28 hex bits)
++ *   SACCH  1-36, 38-121, 123-158: 52 hex bits of RS(63,35) shortened by 5 and
++ *          punctured by 6: a 168-bit MAC PDU and its CRC-12
++ *   FACCH  1-36, 38-68, 90-121, 123-158: 45 hex bits, shortened by 9,
++ *          punctured by 9: a 144-bit MAC PDU and its CRC-12
++ * Voice code words are AMBE+2 3600x2450 frames in exactly the 72-bit air form
++ * DMR uses (same Golay codes, whitening and interleave; tools/gen_p25p2_tables.py
++ * checks the interleave against OP25's), so the radio's DMR vocoder path
++ * takes them unchanged.
++ *
++ * Scrambling: the payload dibits except the DUID are XORed with a sequence
++ * from a 44-bit LFSR seeded with WACN, System ID and NAC; burst b's payload
++ * dibit p takes sequence dibit 180 b + 10 + p.
++ *
++ * No allocation, no RTOS, no hardware. */
++#ifndef P25P2_P2_H
++#define P25P2_P2_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    P2_SYMBOL_RATE = 6000,
++    P2_BURST_DIBITS = 180,
++    P2_ISCH_DIBITS = 20,
++    P2_PAYLOAD_DIBITS = 160,
++    P2_SUPERFRAME_BURSTS = 12,
++    P2_SUPERFRAME_DIBITS = 2160,
++    P2_MASK_BYTES = 540,            /* 4320 bits */
++    P2_SLICE_BYTES = 40,            /* one burst's payload of it: 320 bits */
++    P2_VCW_BYTES = 9,               /* one AMBE+2 frame, 72 bits */
++    P2_FACCH_BYTES = 18,            /* MAC PDU sizes */
++    P2_SACCH_BYTES = 21,
++    P2_ESS_HEX = 44,                /* ESS-B (16) then ESS-A (28) */
++    /* DUID values */
++    P2_DUID_4V = 0,
++    P2_DUID_SACCH_S = 3,            /* scrambled */
++    P2_DUID_2V = 6,
++    P2_DUID_FACCH_S = 9,
++    P2_DUID_SACCH = 12,             /* not scrambled */
++    P2_DUID_LCCH = 13,
++    P2_DUID_FACCH = 15,
++};
++
++#define P2_S_ISCH UINT64_C(0x575D57F7FF)
++
++/* The logical channel (0 or 1) of burst b of a superframe */
++static inline uint8_t p2_burst_channel(unsigned b)
++{
++    return b >= 10 ? (uint8_t)(11 - b) : (uint8_t)(b & 1u);
++}
++/* The ISCH before burst b: S-ISCH, or I-ISCH with chn = b % 4 and loc = b / 4 */
++static inline bool p2_burst_has_sync(unsigned b)
++{
++    return (b & 3u) >= 2;
++}
++
++/* I-ISCH: value = chn << 5 | loc << 3 | fr << 2 | cnt (7 bits) */
++uint64_t p2_isch_encode(uint8_t value);
++/* -2: the S-ISCH; -1: no code word within 7 bit errors; else the value */
++int p2_isch_decode(uint64_t cw, uint8_t *errors);
++static inline uint8_t p2_isch_value(uint8_t chn, uint8_t loc, bool fr, uint8_t cnt)
++{
++    return (uint8_t)((chn & 3u) << 5 | (loc & 3u) << 3 | (fr ? 4u : 0u) | (cnt & 3u));
++}
++
++uint8_t p2_duid_encode(uint8_t duid);
++/* the DUID within one bit error, else -1 */
++int p2_duid_decode(uint8_t cw);
++
++/* The scrambling sequence of a superframe, 4320 bits MSB first */
++void p2_mask(uint32_t wacn, uint16_t sysid, uint16_t nac, uint8_t mask[P2_MASK_BYTES]);
++/* The scrambler's seed, and the part of its sequence burst b's payload takes (dibit p in bits 7-6 of byte p / 4 ...) */
++uint64_t p2_mask_seed(uint32_t wacn, uint16_t sysid, uint16_t nac);
++void p2_mask_burst(uint64_t seed, unsigned burst, uint8_t out[P2_SLICE_BYTES]);
++static inline uint8_t p2_mask_dibit(const uint8_t mask[P2_MASK_BYTES], unsigned d)
++{
++    d %= P2_SUPERFRAME_DIBITS;
++    return (uint8_t)((mask[d >> 2] >> (6 - 2 * (d & 3u))) & 3u);
++}
++
++/* Reed-Solomon (63,35) over GF(64), x^6 + x + 1, roots alpha^1..alpha^28; code word symbol 0 is the highest
++ * degree (data 0-34, parity 35-62), as ezpwd's RS<63,35> that OP25 and dsd-fme decode with. */
++void p2_rs_encode(uint8_t cw[63]);
++/* Errors and erasures; returns the symbols corrected (erasures included), -1 when it cannot */
++int p2_rs_decode(uint8_t cw[63], const uint8_t *erasures, unsigned n_erasures);
++
++/* CRC-12 of a MAC PDU (x^12 + x^11 + x^7 + x^4 + x^2 + x + 1, inverted), over bits MSB first */
++uint16_t p2_crc12(const uint8_t *bytes, unsigned bits);
++
++/* Fields of a payload (160 dibits, descrambled). The DUID positions are left alone. */
++void p2_xcch_encode(bool facch, const uint8_t *pdu, uint8_t payload[P2_PAYLOAD_DIBITS]);
++/* The PDU (18 or 21 bytes) when RS and the CRC check; returns RS corrections, -1 otherwise */
++int p2_xcch_decode(bool facch, const uint8_t payload[P2_PAYLOAD_DIBITS], uint8_t *pdu);
++
++/* Encryption sync (algorithm, key, message indicator) <-> ESS-B and ESS-A hex bits (RS(44,16,29)) */
++void p2_ess_encode(uint8_t algid, uint16_t keyid, const uint8_t mi[9], uint8_t hex[P2_ESS_HEX]);
++int p2_ess_decode(uint8_t hex[P2_ESS_HEX], uint8_t *algid, uint16_t *keyid, uint8_t mi[9]);
++
++/* 4V: four code words and ESS-B part k (hex[4k..4k+3]); 2V: two code words and ESS-A */
++void p2_4v_encode(const uint8_t vcw[4][P2_VCW_BYTES], const uint8_t essb[4], uint8_t payload[P2_PAYLOAD_DIBITS]);
++void p2_4v_decode(const uint8_t payload[P2_PAYLOAD_DIBITS], uint8_t vcw[4][P2_VCW_BYTES], uint8_t essb[4]);
++void p2_2v_encode(const uint8_t vcw[2][P2_VCW_BYTES], const uint8_t essa[28], uint8_t payload[P2_PAYLOAD_DIBITS]);
++void p2_2v_decode(const uint8_t payload[P2_PAYLOAD_DIBITS], uint8_t vcw[2][P2_VCW_BYTES], uint8_t essa[28]);
++
++/* Whether a DUID's payload is scrambled */
++static inline bool p2_duid_scrambled(uint8_t duid)
++{
++    return duid == P2_DUID_4V || duid == P2_DUID_2V || duid == P2_DUID_SACCH_S || duid == P2_DUID_FACCH_S;
++}
++/* A whole burst: ISCH (S-ISCH or I-ISCH code word), DUID, payload scrambled with mask (NULL: never) */
++void p2_burst_build(uint64_t isch, uint8_t duid, const uint8_t payload[P2_PAYLOAD_DIBITS], const uint8_t *mask,
++                    unsigned burst, uint8_t out[P2_BURST_DIBITS]);
++/* Back: the DUID (-1 unknown) and the descrambled payload */
++int p2_burst_parse(const uint8_t in[P2_BURST_DIBITS], const uint8_t *mask, unsigned burst,
++                   uint8_t payload[P2_PAYLOAD_DIBITS]);
++
++/* p2_burst_parse with burst b's part of the sequence (p2_mask_burst) */
++int p2_burst_parse_slice(const uint8_t in[P2_BURST_DIBITS], const uint8_t slice[P2_SLICE_BYTES],
++                         uint8_t payload[P2_PAYLOAD_DIBITS]);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- a/core/p25p2/p2_mac.c
++++ b/core/p25p2/p2_mac.c
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* p2_mac.h: Phase 2 voice channel MAC PDUs. */
++#include "p2_mac.h"
++#include <string.h>
++
++bool p2_mac_build(const p2_mac *m, uint8_t *p, unsigned bytes)
++{
++    if (bytes < 18) return false;
++    memset(p, 0, bytes);
++    p[0] = (uint8_t)((m->opcode & 7u) << 5 | (m->offset & 7u) << 2);
++    switch (m->opcode) {
++    case P2_MAC_PTT:
++        memcpy(p + 1, m->mi, 9);
++        p[10] = m->algid;
++        p[11] = (uint8_t)(m->keyid >> 8);
++        p[12] = (uint8_t)m->keyid;
++        p[13] = (uint8_t)(m->source >> 16);
++        p[14] = (uint8_t)(m->source >> 8);
++        p[15] = (uint8_t)m->source;
++        p[16] = (uint8_t)(m->group >> 8);
++        p[17] = (uint8_t)m->group;
++        return true;
++    case P2_MAC_END_PTT:
++        p[1] = (uint8_t)((m->nac >> 8) & 0x0Fu);
++        p[2] = (uint8_t)m->nac;
++        p[13] = (uint8_t)(m->source >> 16);
++        p[14] = (uint8_t)(m->source >> 8);
++        p[15] = (uint8_t)m->source;
++        p[16] = (uint8_t)(m->group >> 8);
++        p[17] = (uint8_t)m->group;
++        return true;
++    case P2_MAC_IDLE:
++    case P2_MAC_ACTIVE:
++    case P2_MAC_HANGTIME:
++        if (m->user) {
++            p[1] = P2_MCO_GRP_V_CH_USR;
++            p[2] = m->svc;
++            p[3] = (uint8_t)(m->user_group >> 8);
++            p[4] = (uint8_t)m->user_group;
++            p[5] = (uint8_t)(m->user_source >> 16);
++            p[6] = (uint8_t)(m->user_source >> 8);
++            p[7] = (uint8_t)m->user_source;
++        }
++        /* the rest is Null information (0x00) */
++        return true;
++    default:
++        return false;
++    }
++}
++
++bool p2_mac_parse(const uint8_t *p, unsigned bytes, p2_mac *m)
++{
++    memset(m, 0, sizeof *m);
++    if (bytes < 18) return false;
++    m->opcode = (uint8_t)(p[0] >> 5);
++    m->offset = (uint8_t)((p[0] >> 2) & 7u);
++    switch (m->opcode) {
++    case P2_MAC_PTT:
++        memcpy(m->mi, p + 1, 9);
++        m->algid = p[10];
++        m->keyid = (uint16_t)(p[11] << 8 | p[12]);
++        m->source = (uint32_t)p[13] << 16 | (uint32_t)p[14] << 8 | p[15];
++        m->group = (uint16_t)(p[16] << 8 | p[17]);
++        return true;
++    case P2_MAC_END_PTT:
++        m->nac = (uint16_t)((p[1] & 0x0Fu) << 8 | p[2]);
++        m->source = (uint32_t)p[13] << 16 | (uint32_t)p[14] << 8 | p[15];
++        m->group = (uint16_t)(p[16] << 8 | p[17]);
++        return true;
++    case P2_MAC_IDLE:
++    case P2_MAC_ACTIVE:
++    case P2_MAC_HANGTIME:
++    case P2_MAC_SIGNAL:
++        /* messages: only the first is looked at (a voice channel user, when it is one) */
++        if (p[1] == P2_MCO_GRP_V_CH_USR) {
++            m->user = true;
++            m->svc = p[2];
++            m->user_group = (uint16_t)(p[3] << 8 | p[4]);
++            m->user_source = (uint32_t)p[5] << 16 | (uint32_t)p[6] << 8 | p[7];
++        }
++        return true;
++    default:
++        return false;
++    }
++}
+--- a/core/p25p2/p2_mac.h
++++ b/core/p25p2/p2_mac.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* P25 Phase 2 MAC PDUs on a voice channel's FACCH (18 octets) and SACCH (21
++ * octets), as OP25's p25p2_tdma.cc and dsd-fme's p25p2_xcch.c / p25p2_vpdu.c
++ * read them. Octet 0: opcode (bits 7-5), offset (4-2).
++ *   MAC_PTT      1-9 message indicator, 10 algorithm ID, 11-12 key ID,
++ *                13-15 source, 16-17 group
++ *   MAC_END_PTT  1-2 colour code (the NAC, 12 bits), 13-15 source, 16-17 group
++ *   MAC_IDLE, MAC_ACTIVE, MAC_HANGTIME, MAC_SIGNAL: messages from octet 1;
++ *                here the one a voice channel needs, Group Voice Channel User
++ *                (abbreviated, opcode 0x01: service options, group, source),
++ *                and Null fill.
++ * The offset of MAC_PTT and MAC_ACTIVE counts the bursts to the first 4V. */
++#ifndef P25P2_P2_MAC_H
++#define P25P2_P2_MAC_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum { P2_MAC_SIGNAL = 0, P2_MAC_PTT = 1, P2_MAC_END_PTT = 2, P2_MAC_IDLE = 3, P2_MAC_ACTIVE = 4, P2_MAC_HANGTIME = 6 };
++enum { P2_MCO_NULL = 0x00, P2_MCO_GRP_V_CH_USR = 0x01 };
++#define P2_ALGID_CLEAR 0x80u
++#define P2_SVC_ENCRYPTED 0x40u
++
++typedef struct {
++    uint8_t opcode, offset;
++    /* MAC_PTT */
++    uint8_t mi[9];
++    uint8_t algid;
++    uint16_t keyid;
++    /* MAC_PTT, MAC_END_PTT */
++    uint32_t source;
++    uint16_t group;
++    uint16_t nac;                   /* MAC_END_PTT's colour code */
++    /* Group Voice Channel User in MAC_IDLE / ACTIVE / HANGTIME */
++    bool user;
++    uint8_t svc;
++    uint16_t user_group;
++    uint32_t user_source;
++} p2_mac;
++
++/* Into bytes (P2_FACCH_BYTES or P2_SACCH_BYTES); false for an opcode not covered */
++bool p2_mac_build(const p2_mac *m, uint8_t *pdu, unsigned bytes);
++bool p2_mac_parse(const uint8_t *pdu, unsigned bytes, p2_mac *m);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- a/core/p25p2/p2_tables.inc
++++ b/core/p25p2/p2_tables.inc
+@@ -0,0 +1,14 @@
++/* Generated by tools/gen_p25p2_tables.py from OP25 (apps/tdma/isch.py). Do not edit. */
++/* I-ISCH: code word = value (9 bits, most significant row first) x G, XOR c0 */
++static const uint64_t p2_isch_rows[9] = {
++    UINT64_C(0x8816ce36d7),
++    UINT64_C(0x201dfd4f64),
++    UINT64_C(0x100f4b1758),
++    UINT64_C(0x0c00ded18e),
++    UINT64_C(0x020807f7ff),
++    UINT64_C(0x09048d9b72),
++    UINT64_C(0x009da3a171),
++    UINT64_C(0x0058cbaa4e),
++    UINT64_C(0x00343d8597),
++};
++#define P2_ISCH_C0 UINT64_C(0x184229d461)
+--- a/core/p25p2/p2_rx.c
++++ b/core/p25p2/p2_rx.c
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* p2_rx.h: the Phase 2 receiver (the receive half of src/p25p2/p2_call.c, with the scrambling sequence made per
++ * burst). */
++#include "p2_rx.h"
++#include <string.h>
++
++static void channel_reset(p2_rx *rx)
++{
++    for (unsigned c = 0; c < 2; c++) {
++        memset(rx->ch[c].ess, 0, sizeof rx->ch[c].ess);
++        rx->ch[c].v4 = 0;
++        rx->ch[c].algid = P2_ALGID_CLEAR;
++        rx->ch[c].encrypted = false;
++    }
++}
++
++void p2_rx_init(p2_rx *rx, uint8_t follow, uint32_t wacn, uint16_t sysid, uint16_t nac, p2_mac_cb on_mac,
++                p2_voice_cb on_voice, void *ctx)
++{
++    memset(rx, 0, sizeof *rx);
++    rx->follow = follow;
++    rx->scrambled = true;
++    rx->seed = p2_mask_seed(wacn, sysid, nac);
++    rx->on_mac = on_mac;
++    rx->on_voice = on_voice;
++    rx->ctx = ctx;
++    channel_reset(rx);
++}
++
++void p2_rx_reset(p2_rx *rx)
++{
++    rx->shift = 0;
++    rx->locked = rx->known = false;
++    rx->pos = 0;
++    rx->misses = 0;
++    channel_reset(rx);
++}
++
++static unsigned popcount64(uint64_t v)
++{
++    unsigned n = 0;
++    for (; v; v &= v - 1) n++;
++    return n;
++}
++
++void p2_rx_burst(p2_rx *rx, unsigned b, const uint8_t burst[P2_BURST_DIBITS])
++{
++    uint8_t c = p2_burst_channel(b);
++    if (rx->follow != P2_RX_FOLLOW_BOTH && c != rx->follow) return;
++    uint8_t payload[P2_PAYLOAD_DIBITS];
++    int duid;
++    if (rx->scrambled) {
++        uint8_t slice[P2_SLICE_BYTES];
++        p2_mask_burst(rx->seed, b, slice);
++        duid = p2_burst_parse_slice(burst, slice, payload);
++    } else {
++        duid = p2_burst_parse(burst, NULL, b, payload);
++    }
++    rx->bursts++;
++    switch (duid) {
++    case P2_DUID_4V: {
++        uint8_t v[4][P2_VCW_BYTES], essb[4];
++        p2_4v_decode(payload, v, essb);
++        if (rx->ch[c].v4 < 4) memcpy(rx->ch[c].ess + 4 * rx->ch[c].v4, essb, 4);
++        rx->ch[c].v4++;
++        for (unsigned k = 0; k < 4; k++) {
++            rx->vcws++;
++            if (rx->on_voice) rx->on_voice(rx->ctx, c, v[k], rx->ch[c].encrypted);
++        }
++        break;
++    }
++    case P2_DUID_2V: {
++        uint8_t v[2][P2_VCW_BYTES];
++        p2_2v_decode(payload, v, rx->ch[c].ess + 16);
++        for (unsigned k = 0; k < 2; k++) {
++            rx->vcws++;
++            if (rx->on_voice) rx->on_voice(rx->ctx, c, v[k], rx->ch[c].encrypted);
++        }
++        /* the encryption sync takes effect after the 2V that completes it (as OP25) */
++        if (rx->ch[c].v4 == 4) {
++            uint8_t alg, mi[9];
++            uint16_t key;
++            if (p2_ess_decode(rx->ch[c].ess, &alg, &key, mi) >= 0) {
++                rx->ch[c].algid = alg;
++                rx->ch[c].encrypted = alg != P2_ALGID_CLEAR;
++            }
++        }
++        rx->ch[c].v4 = 0;
++        break;
++    }
++    case P2_DUID_SACCH_S:
++    case P2_DUID_SACCH:
++    case P2_DUID_FACCH_S:
++    case P2_DUID_FACCH: {
++        bool facch = duid == P2_DUID_FACCH_S || duid == P2_DUID_FACCH;
++        uint8_t pdu[P2_SACCH_BYTES];
++        p2_mac m;
++        if (p2_xcch_decode(facch, payload, pdu) < 0 || !p2_mac_parse(pdu, facch ? P2_FACCH_BYTES : P2_SACCH_BYTES, &m)) {
++            rx->mac_bad++;
++            break;
++        }
++        rx->mac_ok++;
++        if (m.opcode == P2_MAC_PTT) {
++            rx->ch[c].algid = m.algid;
++            rx->ch[c].encrypted = m.algid != P2_ALGID_CLEAR;
++            rx->ch[c].v4 = 0;
++        } else if (m.user && (m.svc & P2_SVC_ENCRYPTED)) {
++            rx->ch[c].encrypted = true;
++        } else if (m.opcode == P2_MAC_END_PTT || m.opcode == P2_MAC_IDLE) {
++            rx->ch[c].algid = P2_ALGID_CLEAR;
++            rx->ch[c].encrypted = false;
++            rx->ch[c].v4 = 0;
++        }
++        if (rx->on_mac) rx->on_mac(rx->ctx, c, &m);
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++void p2_rx_dibit(p2_rx *rx, uint8_t dibit)
++{
++    rx->shift = ((rx->shift << 2) | (dibit & 3u)) & UINT64_C(0xFFFFFFFFFF);
++    if (!rx->locked) {
++        if (popcount64(rx->shift ^ P2_S_ISCH) <= 4) {
++            rx->locked = true;
++            rx->known = false;
++            rx->misses = 0;
++            for (unsigned i = 0; i < P2_ISCH_DIBITS; i++) rx->buf[i] = (uint8_t)((rx->shift >> (38 - 2 * i)) & 3u);
++            rx->pos = P2_ISCH_DIBITS;
++        }
++        return;
++    }
++    rx->buf[rx->pos++] = dibit & 3u;
++    if (rx->pos < P2_BURST_DIBITS) return;
++    rx->pos = 0;
++    uint64_t isch = 0;
++    for (unsigned i = 0; i < P2_ISCH_DIBITS; i++) isch = isch << 2 | rx->buf[i];
++    uint8_t errs = 0;
++    int v = p2_isch_decode(isch, &errs);
++    int at = -1;
++    if (v >= 0 && (v >> 5) < 2 && ((v >> 3) & 3) < 3) at = ((v >> 3) & 3) * 4 + (v >> 5);
++    if (!rx->known) {
++        if (at >= 0) {
++            rx->known = true;
++            rx->burst = (uint8_t)at;
++            rx->misses = 0;
++        } else if (v != -2 && ++rx->misses > 4) {
++            rx->locked = false;
++            rx->sync_losses++;
++            return;
++        }
++        if (!rx->known) return;
++    } else {
++        unsigned expect = (rx->burst + 1u) % P2_SUPERFRAME_BURSTS;
++        bool ok = (v == -2 && p2_burst_has_sync(expect)) || at == (int)expect;
++        if (at >= 0 && at != (int)expect) expect = (unsigned)at;   /* the I-ISCH is a strong code: follow it */
++        rx->burst = (uint8_t)expect;
++        if (ok) {
++            rx->misses = 0;
++        } else {
++            rx->isch_errors++;
++            if (++rx->misses > 8) {
++                rx->locked = rx->known = false;
++                rx->sync_losses++;
++                channel_reset(rx);
++                return;
++            }
++        }
++    }
++    p2_rx_burst(rx, rx->burst, rx->buf);
++}
+--- a/core/p25p2/p2_rx.h
++++ b/core/p25p2/p2_rx.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* P25 Phase 2 receiver for one TDMA voice channel's outbound, above the physical layer: it finds the superframe in a
++ * dibit stream (S-ISCH sync, the burst number from the I-ISCH), descrambles, and hands out the MAC PDUs and the voice
++ * code words of the logical channels it follows. Encrypted voice (an algorithm other than 0x80 in MAC_PTT or the
++ * ESS) is flagged; nothing is decrypted.
++ *
++ * The scrambling sequence is made per burst from its seed (p2_mask_burst), so the state is small enough to sit in
++ * memory another idle mode lends (about 330 bytes).
++ *
++ * No allocation, no RTOS, no hardware. */
++#ifndef P25P2_P2_RX_H
++#define P25P2_P2_RX_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "p2.h"
++#include "p2_mac.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef void (*p2_mac_cb)(void *ctx, uint8_t channel, const p2_mac *m);
++typedef void (*p2_voice_cb)(void *ctx, uint8_t channel, const uint8_t vcw[P2_VCW_BYTES], bool encrypted);
++
++enum { P2_RX_FOLLOW_BOTH = 0xFF };
++
++typedef struct {
++    uint8_t follow;                 /* 0, 1 or P2_RX_FOLLOW_BOTH */
++    bool scrambled;
++    uint64_t seed;                  /* the scrambler's (p2_mask_seed) */
++    p2_mac_cb on_mac;
++    p2_voice_cb on_voice;
++    void *ctx;
++    /* sync */
++    uint64_t shift;
++    bool locked, known;
++    uint8_t burst, misses;
++    uint16_t pos;
++    uint8_t buf[P2_BURST_DIBITS];
++    /* per channel */
++    struct {
++        uint8_t ess[P2_ESS_HEX];
++        uint8_t v4;                 /* 4V bursts since the last 2V or MAC_PTT */
++        uint8_t algid;
++        bool encrypted;
++    } ch[2];
++    uint32_t bursts, mac_ok, mac_bad, vcws, sync_losses, isch_errors;
++} p2_rx;
++
++void p2_rx_init(p2_rx *rx, uint8_t follow, uint32_t wacn, uint16_t sysid, uint16_t nac, p2_mac_cb on_mac,
++                p2_voice_cb on_voice, void *ctx);
++void p2_rx_dibit(p2_rx *rx, uint8_t dibit);
++void p2_rx_reset(p2_rx *rx);
++/* A burst whose superframe position the caller knows: decoded as the stream receiver would */
++void p2_rx_burst(p2_rx *rx, unsigned b, const uint8_t burst[P2_BURST_DIBITS]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+--- a/core/p25p2/p25p2_engine.c
++++ b/core/p25p2/p25p2_engine.c
+@@ -0,0 +1,154 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// P25 Phase 2 receive on one timeslot (p25p2_engine.h, docs/spec/p25-phase2-rx.md)
++#include "p25p2_engine.h"
++
++#include <string.h>
++
++// The outbound as the soft modem reads it: a 3 pi / 4 phase step over a symbol is 3/8 of 6000 Hz, 2250 Hz, the outer
++// level; pi / 4 the inner one, a third of it. The S-ISCH (20 dibits, all outer) is the sync. It comes before bursts
++// 2, 3, 6, 7, 10 and 11 of a superframe: three bursts (540 symbols) at the most between two
++static const air_profile_t p2_profile = {
++	.sym_rate = P2_SYMBOL_RATE, .levels = 4, .shape = AIR_SHAPE_DQPSK_DISC, .shape_param = 20,
++	.dev_outer_hz = 2250, .timing = AIR_TIMING_CONTINUOUS, .bw = 0, .slot_syms = 0,
++	.sync_every_syms = 3 * P2_BURST_DIBITS, .sync_any_syms = 0, .idle = 0, .nsyncs = 1,
++	.sync = { { .id = 0, .nsyms = P2_ISCH_DIBITS, .max_errs = 2, .flags = 0, .frame_at = 0,
++		    .syms = { 0x57, 0x5D, 0x57, 0xF7, 0xFF } } },
++};
++
++#define EQ_ONE		4096
++#define EQ_W_MAX	2048	// no side tap past half the center one: the equalizer can't run away on noise
++#define EQ_MU_SHIFT	6	// the step: error x input / 64, in 1/4096
++
++// The levels a symbol's soft value has at nominal (air_sym_level x AIR_SOFT_OUTER / 3), by dibit
++static const int16_t lvl[4] = { AIR_SOFT_OUTER / 3, AIR_SOFT_OUTER, -AIR_SOFT_OUTER / 3, -AIR_SOFT_OUTER };
++
++static uint8_t slice(int32_t v)
++{
++	return v >= 2 * AIR_SOFT_OUTER / 3 ? 1 : v >= 0 ? 0 : v >= -2 * AIR_SOFT_OUTER / 3 ? 2 : 3;
++}
++
++// The discriminator path's band edge spreads each symbol's phase step into its neighbors: a five tap equalizer whose
++// side taps follow the decisions (LMS) takes most of that back. The symbol out is the one two symbols back
++uint8_t p25p2_eq(p25p2_engine_t *e, int8_t soft)
++{
++	int32_t y = 0, err;
++	uint8_t d;
++
++	memmove(e->eq_x, e->eq_x + 1, (P25P2_EQ_TAPS - 1) * sizeof e->eq_x[0]);
++	e->eq_x[P25P2_EQ_TAPS - 1] = soft;
++	for (unsigned k = 0; k < P25P2_EQ_TAPS; k++)
++		y += (k == P25P2_EQ_TAPS / 2 ? EQ_ONE : e->eq_w[k]) * e->eq_x[k];
++	y /= EQ_ONE;
++	d = slice(y);
++	err = lvl[d] - y;
++	for (unsigned k = 0; k < P25P2_EQ_TAPS; k++) {
++		int32_t w;
++
++		if (k == P25P2_EQ_TAPS / 2)
++			continue;
++		w = e->eq_w[k] + (err * e->eq_x[k]) / (1 << EQ_MU_SHIFT);
++		e->eq_w[k] = (int16_t)(w > EQ_W_MAX ? EQ_W_MAX : w < -EQ_W_MAX ? -EQ_W_MAX : w);
++	}
++	return d;
++}
++
++static void on_mac(void *ctx, uint8_t ch, const p2_mac *m)
++{
++	p25p2_engine_t *e = ctx;
++
++	if (ch != e->slot)
++		return;
++	switch (m->opcode) {
++	case P2_MAC_PTT:
++		if (e->hooks->call)
++			e->hooks->call(m->group, m->source, m->algid != P2_ALGID_CLEAR, e->ctx);
++		break;
++	case P2_MAC_END_PTT:
++	case P2_MAC_IDLE:
++		if (m->opcode == P2_MAC_IDLE && m->user)
++			break;		// an idle message that still names a call on this slot
++		if (e->hooks->end)
++			e->hooks->end(e->ctx);
++		break;
++	default:
++		if (m->user && e->hooks->call)
++			e->hooks->call(m->user_group, m->user_source, (m->svc & P2_SVC_ENCRYPTED) != 0, e->ctx);
++		break;
++	}
++}
++
++static void on_voice(void *ctx, uint8_t ch, const uint8_t vcw[P2_VCW_BYTES], bool encrypted)
++{
++	p25p2_engine_t *e = ctx;
++
++	if (ch != e->slot)
++		return;
++	e->st.vcws++;
++	if (encrypted) {
++		e->st.enc_vcws++;
++		return;
++	}
++	if (e->hooks->voice)
++		e->hooks->voice(vcw, e->ctx);
++}
++
++// Provider's task: symbols to the equalizer and the receiver
++static void on_event(const air_event_t *ev, void *ctx)
++{
++	p25p2_engine_t *e = ctx;
++	const air_chunk_t *c = ev->chunk;
++	uint32_t before;
++
++	if (ev->kind != AIR_EV_RX || c == NULL || !e->open)
++		return;
++	e->st.chunks++;
++	if (c->flags & AIR_CHUNK_GAP)
++		memset(e->eq_x, 0, sizeof e->eq_x);
++	before = e->rx.bursts;
++	for (uint16_t i = 0; i < c->nsyms; i++) {
++		uint8_t d = c->soft != NULL ? p25p2_eq(e, c->soft[i])
++					    : (uint8_t)((c->hard[i >> 2] >> (6 - 2 * (i & 3u))) & 3u);
++
++		p2_rx_dibit(&e->rx, d);
++	}
++	e->st.bursts += e->rx.bursts - before;
++	e->st.mac_ok = e->rx.mac_ok;
++	e->st.mac_bad = e->rx.mac_bad;
++	e->st.sync_losses = e->rx.sync_losses;
++	e->st.isch_errors = e->rx.isch_errors;
++}
++
++uint32_t p25p2_engine_fit(const hal_air_t *air)
++{
++	if (air == NULL || air->fit == NULL)
++		return 0;
++	return air->fit(&p2_profile) & AIR_FIT_RX ? air->fit(&p2_profile) : 0;
++}
++
++bool p25p2_engine_begin(p25p2_engine_t *e, const hal_air_t *air, uint32_t wacn, uint16_t sysid, uint16_t nac,
++			uint8_t slot, const p25p2_engine_hooks_t *hooks, void *ctx)
++{
++	memset(e, 0, sizeof *e);
++	if (!p25p2_engine_fit(air) || hooks == NULL || slot > 1)
++		return false;
++	e->air = air;
++	e->hooks = hooks;
++	e->ctx = ctx;
++	e->slot = slot;
++	// Only our slot's bursts are decoded: the other one's cost nothing past their ISCH
++	p2_rx_init(&e->rx, slot, wacn, sysid, nac, on_mac, on_voice, e);
++	e->open = true;
++	if (!air->open(&p2_profile, on_event, e)) {
++		e->open = false;
++		return false;
++	}
++	return true;
++}
++
++void p25p2_engine_end(p25p2_engine_t *e)
++{
++	if (!e->open)
++		return;
++	e->air->close();	// the provider calls nothing after its close
++	e->open = false;
++}
+--- a/core/p25p2/p25p2_engine.h
++++ b/core/p25p2/p25p2_engine.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// P25 Phase 2 receive on one timeslot of a TDMA voice channel (docs/spec/p25-phase2-rx.md): the outbound H-DQPSK
++// through the board's air interface provider, as a 4-level signal of 6000 symbols/s read through its discriminator
++// (AIR_SHAPE_DQPSK_DISC), a decision-directed equalizer on the soft values, then the receiver above the physical
++// layer (p2_rx.h). It hands out the call's fields, its clear voice frames (AMBE+2 3600x2450 in DMR's 72-bit air form)
++// and its end. Receive only: nothing is transmitted.
++//
++// Pure: no RTOS call. begin / end from the radio task, the hooks from the provider's task.
++#ifndef RFOUNDRY_P25P2_ENGINE_H
++#define RFOUNDRY_P25P2_ENGINE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "../../hal/hal_air.h"
++#include "p2_rx.h"
++
++typedef struct {
++	// A call's fields on our timeslot: from MAC_PTT, or a Group Voice Channel User message (a late entry)
++	void (*call)(uint16_t tg, uint32_t src, bool enc, void *ctx);
++	// A voice frame of our timeslot, clear only (an encrypted call's frames are counted, not handed out)
++	void (*voice)(const uint8_t vcw[P2_VCW_BYTES], void *ctx);
++	// MAC_END_PTT or MAC_IDLE on our timeslot
++	void (*end)(void *ctx);
++} p25p2_engine_hooks_t;
++
++#define P25P2_EQ_TAPS	5
++
++typedef struct {
++	uint32_t chunks;	// symbol chunks from the provider
++	uint32_t bursts;	// bursts of our timeslot decoded (any DUID)
++	uint32_t mac_ok, mac_bad;	// MAC PDUs whose RS and CRC held, and those that did not (a measure of the signal)
++	uint32_t vcws;		// voice frames of our timeslot
++	uint32_t enc_vcws;	// ... of those, encrypted (not handed out)
++	uint32_t sync_losses, isch_errors;
++} p25p2_stats_t;
++
++typedef struct {
++	p2_rx rx;
++	int16_t eq_x[P25P2_EQ_TAPS];	// soft values, the newest last; the symbol leaving is the center one
++	int16_t eq_w[P25P2_EQ_TAPS];	// x 4096; the center tap is fixed at 4096
++	const hal_air_t *air;
++	const p25p2_engine_hooks_t *hooks;
++	void *ctx;
++	uint8_t slot;
++	bool open;
++	p25p2_stats_t st;
++} p25p2_engine_t;
++
++// What the provider gives Phase 2 receive: AIR_FIT_xxx, 0 = this board can't
++uint32_t p25p2_engine_fit(const hal_air_t *air);
++// Start receiving timeslot `slot` (0 or 1) of the voice channel the board is tuned to. wacn, sysid and nac seed the
++// scrambler (the system's, and the site's NAC). False: no fit, or the provider would not open
++bool p25p2_engine_begin(p25p2_engine_t *e, const hal_air_t *air, uint32_t wacn, uint16_t sysid, uint16_t nac,
++			uint8_t slot, const p25p2_engine_hooks_t *hooks, void *ctx);
++void p25p2_engine_end(p25p2_engine_t *e);
++// The soft values to dibits: the equalizer, for tests
++uint8_t p25p2_eq(p25p2_engine_t *e, int8_t soft);
++
++#endif
+--- a/tests/host/p25p2EngineTest.c
++++ b/tests/host/p25p2EngineTest.c
+@@ -0,0 +1,277 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// P25 Phase 2 receive (core/p25p2, docs/spec/p25-phase2-rx.md) through the soft modem as a board's discriminator tap
++// gives it: a site's outbound (two calls, one a timeslot) as H-DQPSK, root raised cosine 0.2, on a 12.5 kHz channel,
++// through an FM discriminator, an audio low-pass and 8 kHz sampling, with noise. The engine on timeslot 1 must report
++// its call, hand out its voice frames (the parameter bits checked through the AMBE+2 FEC) and its end.
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "air/air_softmodem.h"
++#include "dmr/ambe/ambeFec.h"
++#include "p25p2/p25p2_engine.h"
++#include "p25p2_tx.h"
++
++static int fails, checks;
++#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++	printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++#define WACN	0xBEE00u
++#define SYSID	0x2D1u
++#define NAC	0x2D2u
++#define FRAMES	200
++#define FS	48000
++#define SPS	8	// 48 kHz / 6000 symbols/s
++
++// ── The fake board: a tap of 8 kHz, its band 0-3000 Hz, into the soft modem; its chunks as the provider's events ──
++static bool tap_start(void) { return true; }
++static uint16_t tap_read(int16_t *b, uint16_t m) { (void)b; (void)m; return 0; }
++static hal_baseband_t bb = { .rx_rate_hz = 8000, .rx_channels = 1, .rx_lo_hz = 0, .rx_hi_hz = 3000,
++			     .rx_start = tap_start, .rx_read = tap_read };
++static air_softmodem_t sm;
++static air_event_cb_t ev_cb;
++static void *ev_ctx;
++static bool opened, closed;
++
++static void sm_out(const air_chunk_t *c, void *ctx)
++{
++	air_event_t ev = { .kind = AIR_EV_RX, .t_us = c->t_us, .chunk = c };
++
++	(void)ctx;
++	if (ev_cb)
++		ev_cb(&ev, ev_ctx);
++}
++static uint32_t f_fit(const air_profile_t *p) { return air_softmodem_rx_fit(p, &bb); }
++static bool f_open(const air_profile_t *p, air_event_cb_t cb, void *ctx)
++{
++	if (!air_softmodem_rx_open(&sm, p, bb.rx_rate_hz, 0, sm_out, NULL))
++		return false;
++	ev_cb = cb;
++	ev_ctx = ctx;
++	opened = true;
++	return true;
++}
++static void f_close(void) { ev_cb = NULL; closed = true; }
++static const hal_air_t air = { .fit = f_fit, .open = f_open, .close = f_close };
++
++// ── What the engine hands out ──
++static uint8_t params[2][FRAMES][AMBE_PARAM_BITS];
++static unsigned got, exact, bit_errors, calls, ends;
++static uint16_t call_tg;
++static uint32_t call_src;
++static bool call_enc;
++
++static void h_call(uint16_t tg, uint32_t src, bool enc, void *ctx)
++{
++	(void)ctx;
++	calls++;
++	call_tg = tg;
++	call_src = src;
++	call_enc |= enc;	// (MAC_PTT says so; a later Group Voice Channel User may not)
++}
++static void h_voice(const uint8_t vcw[P2_VCW_BYTES], void *ctx)
++{
++	uint8_t b[AMBE_PARAM_BITS];
++	unsigned e = 0;
++
++	(void)ctx;
++	ambeFecDecode(vcw, b, NULL);
++	if (got < FRAMES) {
++		for (unsigned k = 0; k < AMBE_PARAM_BITS; k++)
++			e += b[k] != params[1][got][k];
++		exact += e == 0;
++		bit_errors += e;
++	}
++	got++;
++}
++static void h_end(void *ctx) { (void)ctx; ends++; }
++static const p25p2_engine_hooks_t hooks = { h_call, h_voice, h_end };
++
++// ── The site: two calls, timeslot 0 to group 1234, timeslot 1 to group 4321 ──
++static uint32_t rnd = 0x5EED1234u;
++static uint32_t next(void) { rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5; return rnd; }
++static double gauss(void)
++{
++	double u = (next() + 1.0) / 4294967297.0, v = (next() + 1.0) / 4294967297.0;
++
++	return sqrt(-2 * log(u)) * cos(2 * M_PI * v);
++}
++
++static unsigned site_dibits(uint8_t *out, unsigned max, bool enc1)
++{
++	static uint8_t mask[P2_MASK_BYTES];
++	p2_tx t[2];
++	p2_tx *ch[2] = { &t[0], &t[1] };
++	static const uint16_t group[2] = { 1234, 4321 };
++	static const uint32_t source[2] = { 0xABCDE, 777 };
++	unsigned sent[2] = { 0, 0 }, n_out = 0;
++
++	p2_mask(WACN, SYSID, NAC, mask);
++	p2_tx_init(&t[0], NAC);
++	p2_tx_init(&t[1], NAC);
++	for (unsigned n = 0; n < 4 + (FRAMES * 20 + 359) / 360 + 3; n++)
++		for (unsigned b = 0; b < P2_SUPERFRAME_BURSTS; b++) {
++			if (n == 2 && b == 0) {
++				p2_tx_begin(ch[0], group[0], source[0]);
++				p2_tx_begin(ch[1], group[1], source[1]);
++				if (enc1) {
++					static const uint8_t mi[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++
++					t[1].algid = 0x84;
++					p2_ess_encode(0x84, 0x10, mi, t[1].ess);
++				}
++			}
++			for (unsigned c = 0; c < 2 && n >= 2; c++) {
++				while (sent[c] < FRAMES && sent[c] * 2 < ((n - 2) * 12 + b) * 3 + 6) {
++					uint8_t f[AMBE_FRAME_BYTES];
++
++					for (unsigned i = 0; i < AMBE_PARAM_BITS; i++)
++						params[c][sent[c]][i] = (uint8_t)(next() & 1u);
++					ambeFecEncode(params[c][sent[c]], f);
++					if (!p2_tx_voice(ch[c], f))
++						break;
++					sent[c]++;
++				}
++				if (sent[c] == FRAMES && !ch[c]->ending)
++					p2_tx_end(ch[c]);
++			}
++			if (n_out + P2_BURST_DIBITS > max)
++				return n_out;
++			p2_outbound_burst(ch, b, n, mask, out + n_out);
++			n_out += P2_BURST_DIBITS;
++		}
++	return n_out;
++}
++
++// H-DQPSK (00 +pi/4, 01 +3pi/4, 10 -pi/4, 11 -3pi/4), RRC 0.2 at 48 kHz, noise at snr_db in 12.5 kHz, the
++// discriminator, a low-pass at lpf_hz, every sixth sample: Hz x 4 as the tap's counts
++static unsigned modulate(const uint8_t *d, unsigned nd, double snr_db, double lpf_hz, int16_t *out)
++{
++	enum { SPAN = 8, NH = 2 * SPAN * SPS + 1, NL = 255 };
++	static const double step[4] = { M_PI / 4, 3 * M_PI / 4, -M_PI / 4, -3 * M_PI / 4 };
++	double h[NH], lp[NL], ph = 0, hsum = 0, lsum = 0;
++	unsigned n = (nd + 2 * SPAN) * SPS, n_out = 0;
++	double *re = calloc(n, sizeof(double)), *im = calloc(n, sizeof(double)), *f = calloc(n, sizeof(double));
++
++	for (int i = 0; i < NH; i++) {
++		double t = (double)(i - SPAN * SPS) / SPS, a = 0.2, x;
++
++		if (fabs(t) < 1e-9)
++			x = 1 - a + 4 * a / M_PI;
++		else if (fabs(fabs(4 * a * t) - 1) < 1e-9)
++			x = a / sqrt(2) * ((1 + 2 / M_PI) * sin(M_PI / (4 * a)) + (1 - 2 / M_PI) * cos(M_PI / (4 * a)));
++		else
++			x = (sin(M_PI * t * (1 - a)) + 4 * a * t * cos(M_PI * t * (1 + a))) / (M_PI * t * (1 - pow(4 * a * t, 2)));
++		h[i] = x;
++		hsum += x * x;
++	}
++	for (unsigned k = 0; k < nd; k++) {
++		ph += step[d[k] & 3u];
++		for (int i = 0; i < NH; i++) {
++			unsigned at = k * SPS + (unsigned)i;
++
++			re[at] += cos(ph) * h[i] / sqrt(hsum);
++			im[at] += sin(ph) * h[i] / sqrt(hsum);
++		}
++	}
++	double p = 0;
++	for (unsigned i = 0; i < n; i++)
++		p += re[i] * re[i] + im[i] * im[i];
++	p /= n;
++	double sd = sqrt(p / pow(10, snr_db / 10) / 2 * FS / 12500.0);
++	for (unsigned i = 0; i < n; i++) {
++		re[i] += sd * gauss();
++		im[i] += sd * gauss();
++	}
++	for (unsigned i = 1; i < n; i++)
++		f[i] = atan2(im[i] * re[i - 1] - re[i] * im[i - 1], re[i] * re[i - 1] + im[i] * im[i - 1]) * FS / (2 * M_PI);
++	for (int i = 0; i < NL; i++) {
++		double t = i - (NL - 1) / 2.0, w = 0.54 - 0.46 * cos(2 * M_PI * i / (NL - 1));
++
++		lp[i] = (fabs(t) < 1e-9 ? 2 * lpf_hz / FS : sin(2 * M_PI * lpf_hz / FS * t) / (M_PI * t)) * w;
++		lsum += lp[i];
++	}
++	for (unsigned i = (NL - 1) / 2; i + (NL - 1) / 2 < n; i += FS / 8000) {
++		double y = 0;
++
++		for (int k = 0; k < NL; k++)
++			y += f[i + (unsigned)k - (NL - 1) / 2] * lp[k];
++		y = y / lsum * 4;
++		out[n_out++] = (int16_t)(y > 32767 ? 32767 : y < -32767 ? -32767 : y);
++	}
++	free(re);
++	free(im);
++	free(f);
++	return n_out;
++}
++
++static void run(const char *what, double snr_db, double lpf_hz, bool enc1, unsigned want_frames, unsigned want_exact)
++{
++	static uint8_t dibits[40000];
++	static int16_t samples[80000];
++	static p25p2_engine_t e;
++	unsigned nd, ns;
++	uint32_t t = 0;
++
++	rnd = 0x5EED1234u;
++	got = exact = bit_errors = calls = ends = 0;
++	call_tg = 0;
++	call_src = 0;
++	call_enc = false;
++	opened = closed = false;
++	nd = site_dibits(dibits, sizeof dibits, enc1);
++	ns = modulate(dibits, nd, snr_db, lpf_hz, samples);
++	CHECK(p25p2_engine_fit(&air) & AIR_FIT_RX, "%s: fits the tap", what);
++	CHECK(p25p2_engine_begin(&e, &air, WACN, SYSID, NAC, 1, &hooks, NULL) && opened, "%s: begins", what);
++	for (unsigned i = 0; i < ns; i += 256) {
++		uint16_t k = (uint16_t)(ns - i < 256 ? ns - i : 256);
++
++		air_softmodem_rx(&sm, samples + i, k, t);
++		t += k * 125u;
++	}
++	p25p2_engine_end(&e);
++	printf("  %s: frames %u/%u, exact %u, bit errors %.2f%%, MAC %u/%u, sync losses %u, calls %u, ends %u\n", what, got,
++	       FRAMES, exact, got ? 100.0 * bit_errors / (got * 49.0) : 0, e.st.mac_ok, e.st.mac_ok + e.st.mac_bad,
++	       e.st.sync_losses, calls, ends);
++	CHECK(closed, "%s: closed", what);
++	CHECK(calls >= 1 && call_tg == 4321 && call_src == 777, "%s: the call: tg %u src %u", what, call_tg,
++	      (unsigned)call_src);
++	CHECK(ends >= 1, "%s: its end", what);
++	if (enc1) {
++		CHECK(got == 0 && e.st.enc_vcws >= FRAMES - 8 && call_enc, "%s: encrypted: %u out, %u counted", what, got,
++		      (unsigned)e.st.enc_vcws);
++		return;
++	}
++	CHECK(got >= want_frames && got <= FRAMES + 4, "%s: frames %u", what, got);
++	CHECK(exact >= want_exact, "%s: exact %u", what, exact);
++}
++
++int main(void)
++{
++	// The equalizer alone: a known spread (a quarter of each neighbor) is taken out
++	{
++		static p25p2_engine_t e;
++		static const int8_t lv[4] = { 32, 96, -32, -96 };
++		uint8_t sym[4000];
++		unsigned wrong = 0;
++
++		memset(&e, 0, sizeof e);
++		for (unsigned i = 0; i < 4000; i++)
++			sym[i] = (uint8_t)(next() & 3u);
++		for (unsigned i = 1; i + 1 < 4000; i++) {
++			int v = lv[sym[i]] + (lv[sym[i - 1]] + lv[sym[i + 1]]) / 5;
++			uint8_t d = p25p2_eq(&e, (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v));
++
++			if (i > 2000 && d != sym[i - 2])
++				wrong++;
++		}
++		CHECK(wrong == 0, "equalizer: %u wrong after training (a fifth of each neighbor)", wrong);
++	}
++	run("clean", 40, 3000, false, FRAMES - 4, FRAMES * 8 / 10);
++	run("20 dB", 20, 3000, false, FRAMES - 8, FRAMES * 7 / 10);
++	run("wide tap", 25, 3400, false, FRAMES - 4, FRAMES * 9 / 10);
++	run("encrypted", 30, 3000, true, 0, 0);
++	printf("p25p2EngineTest: %d checks, %d failed\n", checks, fails);
++	return fails != 0;
++}
+--- a/tests/host/p25p2_tx.c
++++ b/tests/host/p25p2_tx.c
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* p25p2_tx.h: the sender, for tests */
++#include "p25p2_tx.h"
++#include <string.h>
++
++const uint8_t p2_silence_vcw[P2_VCW_BYTES] = { 0xB9, 0xE8, 0x81, 0x52, 0x61, 0x73, 0x00, 0x2A, 0x6B };
++
++/* ---- sender ---- */
++
++void p2_tx_init(p2_tx *tx, uint16_t nac)
++{
++    memset(tx, 0, sizeof *tx);
++    tx->nac = nac;
++}
++
++void p2_tx_begin(p2_tx *tx, uint16_t group, uint32_t source)
++{
++    static const uint8_t no_mi[9];
++    tx->state = P2_TX_PTT;
++    tx->left = P2_TX_PTT_BURSTS;
++    tx->group = group;
++    tx->source = source;
++    tx->ending = false;
++    tx->cycle = 0;
++    tx->head = tx->count = 0;
++    tx->algid = P2_ALGID_CLEAR;
++    p2_ess_encode(P2_ALGID_CLEAR, 0, no_mi, tx->ess);
++}
++
++bool p2_tx_voice(p2_tx *tx, const uint8_t vcw[P2_VCW_BYTES])
++{
++    if (tx->state == P2_TX_IDLE || tx->ending || tx->count >= P2_TX_QUEUE) return false;
++    memcpy(tx->q[(tx->head + tx->count) % P2_TX_QUEUE], vcw, P2_VCW_BYTES);
++    tx->count++;
++    return true;
++}
++
++void p2_tx_end(p2_tx *tx)
++{
++    if (tx->state == P2_TX_PTT) {
++        /* nothing said yet: straight to the end */
++        tx->state = P2_TX_END;
++        tx->left = P2_TX_END_BURSTS;
++    }
++    tx->ending = true;
++}
++
++static void pop(p2_tx *tx, uint8_t vcw[P2_VCW_BYTES])
++{
++    if (tx->count) {
++        memcpy(vcw, tx->q[tx->head], P2_VCW_BYTES);
++        tx->head = (uint8_t)((tx->head + 1) % P2_TX_QUEUE);
++        tx->count--;
++        tx->voice_frames++;
++    } else {
++        memcpy(vcw, p2_silence_vcw, P2_VCW_BYTES);
++        tx->padded++;
++    }
++}
++
++static uint8_t mac_burst(p2_tx *tx, bool sacch, uint8_t offset, uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    p2_mac m = { 0 };
++    m.offset = offset;
++    switch (tx->state) {
++    case P2_TX_PTT:
++        m.opcode = P2_MAC_PTT;
++        m.algid = tx->algid;
++        m.source = tx->source;
++        m.group = tx->group;
++        break;
++    case P2_TX_VOICE:
++    case P2_TX_HANG:
++        m.opcode = tx->state == P2_TX_VOICE ? P2_MAC_ACTIVE : P2_MAC_HANGTIME;
++        m.user = true;
++        m.svc = 0x04;   /* priority 4, clear, group */
++        m.user_group = tx->group;
++        m.user_source = tx->source;
++        break;
++    case P2_TX_END:
++        m.opcode = P2_MAC_END_PTT;
++        m.nac = tx->nac;
++        m.source = tx->source;
++        m.group = tx->group;
++        break;
++    default:
++        m.opcode = P2_MAC_IDLE;
++        break;
++    }
++    uint8_t pdu[P2_SACCH_BYTES];
++    p2_mac_build(&m, pdu, sacch ? P2_SACCH_BYTES : P2_FACCH_BYTES);
++    p2_xcch_encode(!sacch, pdu, payload);
++    return sacch ? P2_DUID_SACCH_S : P2_DUID_FACCH_S;
++}
++
++uint8_t p2_tx_burst(p2_tx *tx, unsigned b, uint8_t payload[P2_PAYLOAD_DIBITS])
++{
++    memset(payload, 0, P2_PAYLOAD_DIBITS);
++    tx->bursts++;
++    if (b >= 10) return mac_burst(tx, true, tx->state == P2_TX_VOICE ? (uint8_t)((5 - tx->cycle) % 5) : 0, payload);
++    switch (tx->state) {
++    case P2_TX_PTT: {
++        /* offset: voice bursts of this channel between this one and the first 4V */
++        uint8_t duid = mac_burst(tx, false, (uint8_t)(tx->left - 1), payload);
++        if (--tx->left == 0) {
++            tx->state = P2_TX_VOICE;
++            tx->cycle = 0;
++        }
++        return duid;
++    }
++    case P2_TX_VOICE: {
++        if (tx->ending && !tx->count) {
++            tx->state = P2_TX_END;
++            tx->left = P2_TX_END_BURSTS;
++            return p2_tx_burst(tx, b, payload);
++        }
++        uint8_t duid;
++        if (tx->cycle < 4) {
++            uint8_t v[4][P2_VCW_BYTES];
++            for (unsigned k = 0; k < 4; k++) pop(tx, v[k]);
++            p2_4v_encode((const uint8_t(*)[P2_VCW_BYTES])v, tx->ess + 4 * tx->cycle, payload);
++            duid = P2_DUID_4V;
++        } else {
++            uint8_t v[2][P2_VCW_BYTES];
++            for (unsigned k = 0; k < 2; k++) pop(tx, v[k]);
++            p2_2v_encode((const uint8_t(*)[P2_VCW_BYTES])v, tx->ess + 16, payload);
++            duid = P2_DUID_2V;
++        }
++        tx->cycle = (uint8_t)((tx->cycle + 1) % 5);
++        return duid;
++    }
++    case P2_TX_END: {
++        uint8_t duid = mac_burst(tx, false, 0, payload);
++        if (--tx->left == 0) {
++            tx->state = P2_TX_HANG;
++            tx->left = P2_TX_HANG_BURSTS;
++        }
++        return duid;
++    }
++    case P2_TX_HANG: {
++        uint8_t duid = mac_burst(tx, false, 0, payload);
++        if (--tx->left == 0) tx->state = P2_TX_IDLE;
++        return duid;
++    }
++    default:
++        return mac_burst(tx, false, 0, payload);
++    }
++}
++
++void p2_outbound_burst(p2_tx *ch[2], unsigned b, unsigned n, const uint8_t mask[P2_MASK_BYTES],
++                       uint8_t out[P2_BURST_DIBITS])
++{
++    uint8_t payload[P2_PAYLOAD_DIBITS];
++    uint8_t duid = p2_tx_burst(ch[p2_burst_channel(b)], b, payload);
++    uint64_t isch = p2_burst_has_sync(b) ? P2_S_ISCH
++                                         : p2_isch_encode(p2_isch_value((uint8_t)(b & 3u), (uint8_t)(b / 4), false,
++                                                                        (uint8_t)(n & 3u)));
++    p2_burst_build(isch, duid, payload, mask, b, out);
++}
++
++/* ---- receiver ---- */
++
+--- a/tests/host/p25p2_tx.h
++++ b/tests/host/p25p2_tx.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* A Phase 2 site's outbound for tests: the sender half of the fork's src/p25p2/p2_call.c (the receiver is
++ * core/p25p2/p2_rx.c) */
++#ifndef P25P2_TX_TEST_H
++#define P25P2_TX_TEST_H
++#include <stdbool.h>
++#include <stdint.h>
++#include "p25p2/p2.h"
++#include "p25p2/p2_mac.h"
++/* The AMBE+2 silence frame in its 72-bit air form (as DMR's) */
++extern const uint8_t p2_silence_vcw[P2_VCW_BYTES];
++
++enum { P2_TX_IDLE, P2_TX_PTT, P2_TX_VOICE, P2_TX_END, P2_TX_HANG };
++enum { P2_TX_QUEUE = 24, P2_TX_PTT_BURSTS = 2, P2_TX_END_BURSTS = 2, P2_TX_HANG_BURSTS = 5 };
++
++typedef struct {
++    uint16_t nac;
++    uint8_t state;
++    uint16_t group;
++    uint32_t source;
++    uint8_t left;                   /* bursts left in PTT / END / HANG */
++    bool ending;
++    uint8_t cycle;                  /* the next voice burst: 0-3 a 4V, 4 the 2V */
++    uint8_t algid;                  /* MAC_PTT's (P2_ALGID_CLEAR from p2_tx_begin) */
++    uint8_t ess[P2_ESS_HEX];
++    uint8_t q[P2_TX_QUEUE][P2_VCW_BYTES];
++    uint8_t head, count;
++    uint32_t bursts, voice_frames, padded;
++} p2_tx;
++
++void p2_tx_init(p2_tx *tx, uint16_t nac);
++void p2_tx_begin(p2_tx *tx, uint16_t group, uint32_t source);
++/* One 20 ms frame; false when the queue is full */
++bool p2_tx_voice(p2_tx *tx, const uint8_t vcw[P2_VCW_BYTES]);
++/* PTT up: the queued frames go out (the last 4V / 2V padded with silence), then the end */
++void p2_tx_end(p2_tx *tx);
++/* The payload for this channel's burst at superframe position b (b must be one of its positions);
++ * returns the DUID */
++uint8_t p2_tx_burst(p2_tx *tx, unsigned b, uint8_t payload[P2_PAYLOAD_DIBITS]);
++static inline bool p2_tx_busy(const p2_tx *tx)
++{
++    return tx->state != P2_TX_IDLE;
++}
++/* A site's outbound burst b of superframe n: the ISCH, then the burst of the channel b belongs to, scrambled */
++void p2_outbound_burst(p2_tx *ch[2], unsigned b, unsigned n, const uint8_t mask[P2_MASK_BYTES],
++                       uint8_t out[P2_BURST_DIBITS]);
++
++#endif
+--- a/docs/spec/p25-phase2-rx.md
++++ b/docs/spec/p25-phase2-rx.md
+@@ -0,0 +1,81 @@
++<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
++# P25 Phase 2 receive on a trunked channel
++
++Build switch `CONFIG_P25_PHASE2` (on with `CONFIG_P25_TRUNK` and `CONFIG_DMR`). Receive only. Code: `core/p25p2`,
++`core/p25/p25_follow.c` (`P25_FOLLOW_PHASE2`), `core/radio/radio_p25.c` (Phase 2 calls).
++
++## 1. What it does
++
++A trunked P25 channel follows group calls granted on two-slot (TDMA) voice channels, as well as FDMA ones. The
++follower accepts such a grant when the caller sets `P25_FOLLOW_PHASE2`. It asks for `P25_FOLLOW_TUNE_P2` with
++`id = talk group | timeslot << 16`. The timeslot is the channel number's remainder by the identifier's slots per
++carrier.
++
++Not covered: unit to unit calls on TDMA channels, transmit, encrypted voice (counted, muted, or skipped with the
++system's "skip encrypted calls"), TDMA control channels (LCCH).
++
++## 2. Physical layer through a discriminator tap
++
++The outbound is H-DQPSK, 6000 symbols/s, root raised cosine 0.2. A discriminator gives the rate of change of the
++phase; integrated from one symbol center to the next it is the symbol's phase step. The soft modem's integrate and
++dump over a symbol does that integration. So the signal reads as a 4-level one:
++
++| Dibit | Phase step | Mean frequency over the symbol | Soft modem level |
++|---|---|---|---|
++| 01 | +3π/4 | +2250 Hz | +3 |
++| 00 | +π/4 | +750 Hz | +1 |
++| 10 | −π/4 | −750 Hz | −1 |
++| 11 | −3π/4 | −2250 Hz | −3 |
++
++The profile is `AIR_SHAPE_DQPSK_DISC`, `dev_outer_hz` 2250, the S-ISCH (20 dibits) as its sync. For this shape the soft
++modem accepts a tap from 4/3 of the symbol rate (8000 Hz) whose band reaches half the symbol rate (3000 Hz). Other
++shapes keep 5/3 and 11/20.
++
++A tap's band edge at 3 kHz spreads each phase step into its neighbors. A five-tap decision-directed LMS equalizer on
++the soft values (`p25p2_eq`, the center tap fixed, the side taps at most half of it) removes most of that.
++
++## 3. Above the physical layer
++
++`p2_rx` (from the fork's `src/p25p2`): S-ISCH sync, I-ISCH burst number, DUID, descrambling, SACCH / FACCH (RS and
++CRC-12), 4V / 2V voice code words, ESS. The scrambling sequence for a burst is made from its seed when the burst is
++decoded (`p2_mask_burst`): no 540-byte table. Only the followed timeslot's bursts are decoded.
++
++The engine (`p25p2_engine`) reports, from the provider's task:
++
++| Hook | When |
++|---|---|
++| `call(tg, src, enc)` | MAC_PTT, or a Group Voice Channel User message on our timeslot |
++| `voice(vcw)` | each clear voice frame of our timeslot (AMBE+2 3600x2450, DMR's 72-bit air form) |
++| `end()` | MAC_END_PTT, or MAC_IDLE without a call on our timeslot |
++
++## 4. In the radio core
++
++P25 runs in the vocoder's state block (`hal_vocoder_t.lend`); the AMBE+2 vocoder needs it to play Phase 2 voice. A
++Phase 2 call therefore runs outside P25:
++
++1. The radio task carries out `P25_FOLLOW_TUNE_P2`. It copies the follower into memory an idle mode lends (the NXDN
++   engine's own, `radio_nxdn_idle_mem`; a static block where the vocoder lends nothing), ends the P25 engine and voice
++   path, tunes the voice channel, starts the DMR voice stream (`ambeVoiceStart`) and the Phase 2 engine. The scrambler
++   seed is the system's WACN and System ID (as heard, or as programmed) and the control channel's NAC.
++2. Voice frames go to `ambeVoiceSink()`.
++3. The call ends on `end()` after the call or voice was heard, a talk group other than the granted one on the slot,
++   encryption with "skip encrypted calls", 1 s without a voice frame (no frame at all in the first second: the
++   channel did not answer), or the follower's call limit.
++4. Then the Phase 2 engine and the voice stream stop, P25 starts again on the same channel, and the follower is taken
++   up again (`p25_follow_resume`). `p25_follow_p2_end` sends it back to its control channel, with the reason (`TERM`,
++   `ENC`, `NO_VOICE`, `OTHER`) handled as on an FDMA channel: the ended call's updates are not rejoined, a channel that
++   did not answer waits before it is tried again.
++
++PTT is refused during a Phase 2 call.
++
++## 5. Debug link
++
++View keys `p25p2.*`: calls, fails, ends by reason, frames, encrypted frames, bursts, MAC PDUs that held and that
++failed, sync losses. `mac_bad` against `mac_ok` measures how well the tap carries the signal.
++
++## 6. What is not measured yet
++
++The tap's real band (`HRC7000_AIR_RX_HI_HZ` is the copy's assumed 3000 Hz). Simulated through the soft modem
++(`tests/host/p25p2EngineTest.c`): at 3000 Hz, about 0.3% voice parameter bit errors at 40 dB and 0.6% at 20 dB, MAC
++50-52 of 52. At 3400 Hz, 0.1%. Below about 2700 Hz the signal does not decode. The equalizer assumes the tap's response
++is steady over a call.
