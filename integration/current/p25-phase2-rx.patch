@@ -775,6 +775,14 @@
  airFramerTest: airFramerTest.c $(CORE)/air/air_framer.c $(CORE)/air/air_framer.h $(CORE)/air/air_syms.h $(ROOT)/hal/hal_air.h
  	$(CC) $(CFLAGS) -Wshadow -o $@ airFramerTest.c $(CORE)/air/air_framer.c
  
+@@ -326,6 +334,7 @@
+ 	./m17VoiceTestUp | tail -1
+ 	./codec2HifiDecTest | tail -1
+ 	./p25TrunkTest
++	./p25p2EngineTest | tail -1
+ 	./p25VoiceTest
+ 	./digitalRxAgcTest
+ 	./hrc6000AirTest
 --- a/tests/host/p25TrunkTest.c
 +++ b/tests/host/p25TrunkTest.c
 @@ -990,6 +990,98 @@
